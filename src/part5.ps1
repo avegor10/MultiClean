@@ -1,18 +1,67 @@
+﻿function Get-LogColor {
+    param([string]$Kind)
+    try {
+        $keyMap = @{ ok = 'LogOk'; warn = 'LogWarn'; err = 'LogErr'; head = 'LogHead'; info = 'LogInfo' }
+        if ($script:Palette -and $keyMap.ContainsKey($Kind) -and $script:Palette.Contains([string]$keyMap[$Kind])) {
+            return Get-HexColor ([string]$script:Palette[$keyMap[$Kind]])
+        }
+    } catch {}
+    $isLight = $false
+    try { $isLight = -not $script:DarkTheme } catch {}
+    switch ($Kind) {
+        'ok'   { if ($isLight) { return [System.Drawing.Color]::FromArgb(21, 128, 61) } else { return [System.Drawing.Color]::FromArgb(110, 231, 183) } }
+        'warn' { if ($isLight) { return [System.Drawing.Color]::FromArgb(180, 83, 9) } else { return [System.Drawing.Color]::FromArgb(252, 211, 77) } }
+        'err'  { if ($isLight) { return [System.Drawing.Color]::FromArgb(185, 28, 28) } else { return [System.Drawing.Color]::FromArgb(248, 113, 113) } }
+        'head' { if ($isLight) { return [System.Drawing.Color]::FromArgb(29, 78, 216) } else { return [System.Drawing.Color]::FromArgb(125, 211, 252) } }
+        default {
+            if ($script:TxtLog) { return $script:TxtLog.ForeColor }
+            try { if ($script:Palette -and $script:Palette.Contains('LogText')) { return Get-HexColor ([string]$script:Palette.LogText) } } catch {}
+            return [System.Drawing.Color]::FromArgb(201, 209, 217)
+        }
+    }
+}
+
 function Write-Log {
     param([string]$Message, [string]$Kind = 'info')
     if (-not $script:TxtLog) { return }
-    $col = Get-HexColor $script:Palette.LogText
-    switch ($Kind) {
-        'ok'   { $col = [System.Drawing.Color]::FromArgb(110, 231, 183) }
-        'warn' { $col = [System.Drawing.Color]::FromArgb(252, 211, 77) }
-        'err'  { $col = [System.Drawing.Color]::FromArgb(248, 113, 113) }
-        'head' { $col = [System.Drawing.Color]::FromArgb(125, 211, 252) }
-    }
+    $line = ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $Message)
+    if ($null -eq $script:LogEntries) { $script:LogEntries = @() }
+    $script:LogEntries += [pscustomobject]@{ Text = $line; Kind = $Kind }
+    $col = Get-LogColor $Kind
     $script:TxtLog.SelectionStart = $script:TxtLog.TextLength
     $script:TxtLog.SelectionLength = 0
     $script:TxtLog.SelectionColor = $col
-    $script:TxtLog.AppendText(("[{0}] {1}`r`n" -f (Get-Date -Format 'HH:mm:ss'), $Message))
+    $script:TxtLog.AppendText($line + "`r`n")
     $script:TxtLog.ScrollToCaret()
+}
+
+function Render-Log {
+    if (-not $script:TxtLog) { return }
+    try {
+        $script:TxtLog.Clear()
+        foreach ($e in @($script:LogEntries)) {
+            if ($null -eq $e) { continue }
+            $col = Get-LogColor ([string]$e.Kind)
+            $script:TxtLog.SelectionStart = $script:TxtLog.TextLength
+            $script:TxtLog.SelectionLength = 0
+            $script:TxtLog.SelectionColor = $col
+            $script:TxtLog.AppendText(([string]$e.Text) + "`r`n")
+        }
+        $script:TxtLog.ScrollToCaret()
+    } catch {}
+}
+
+function Update-Badge {
+    try {
+        if ($script:IsAdmin) {
+            $script:Badge.Text = '● Администратор'
+            $script:Badge.ForeColor = Get-ThemeColor 'Green'
+            if ($script:BtnAdmin) { $script:BtnAdmin.Visible = $false }
+        } else {
+            $script:Badge.Text = '● Обычные права'
+            $script:Badge.ForeColor = Get-ThemeColor 'Yellow'
+        }
+    } catch {}
 }
 
 function Set-Page {
@@ -30,19 +79,27 @@ function Set-Page {
     $def = $script:PageDefs[$Key]
     $script:LblPageTitle.Text = $def.Title
     $script:LblPageSub.Text = $def.Subtitle
-    if ($Key -eq 'overview') { try { Update-Overview } catch {} }
+    if ($Key -eq 'overview') {
+        try {
+            if (-not $script:Busy) { $null = Refresh-HealthIfStale }
+            Update-Overview
+        } catch {}
+    }
     elseif ($Key -eq 'history') { try { Update-HistoryView } catch {} }
     elseif ($Key -eq 'optimize') { try { Update-GameView } catch {} }
 }
 
 function Refresh-HealthIfStale {
-    $now = Get-Date
-    if ($null -eq $script:LastHealth -or ($now - $script:LastHealthAt).TotalSeconds -gt 120) {
-        try {
-            $script:LastHealth = Get-HealthData
-            $script:LastHealthAt = $now
-        } catch {}
+    $stale = $true
+    if ($null -ne $script:LastHealth -and $null -ne $script:LastHealthAt) {
+        try { if (((Get-Date) - $script:LastHealthAt).TotalSeconds -le 120) { $stale = $false } } catch { $stale = $true }
     }
+    if (-not $stale) { return $false }
+    try {
+        $script:LastHealth = Get-HealthData
+        $script:LastHealthAt = Get-Date
+        return $true
+    } catch { return $false }
 }
 
 function Update-Overview {
@@ -52,7 +109,7 @@ function Update-Overview {
     if ($h.DiskTotal -gt 0) { $usedPct = [int][math]::Round(($h.DiskTotal - $h.DiskFree) / $h.DiskTotal * 100) }
     $script:StatValues['Disk'].Text = ('{0:N1} ГБ' -f ($h.DiskFree / 1GB))
     $script:StatSubs['Disk'].Text = ('свободно из {0:N0} ГБ • занято {1}%' -f ($h.DiskTotal / 1GB), $usedPct)
-    $script:StatBars['Disk'].Value = $h.DiskFreePct
+    $script:StatBars['Disk'].Value = $usedPct
 
     $script:StatValues['Ram'].Text = ('{0:N1} ГБ' -f $h.RamUsed)
     $script:StatSubs['Ram'].Text = ('используется из {0:N1} ГБ • {1}%' -f $h.RamTotal, $h.RamPct)
@@ -60,7 +117,7 @@ function Update-Overview {
 
     if ($null -ne $h.CpuLoad) { $script:StatValues['Cpu'].Text = "$($h.CpuLoad)%" } else { $script:StatValues['Cpu'].Text = '—' }
     $script:StatSubs['Cpu'].Text = 'текущая загрузка процессора'
-    if ($null -ne $h.CpuLoad) { $script:StatBars['Cpu'].Value = $h.CpuLoad }
+    if ($null -ne $h.CpuLoad) { $script:StatBars['Cpu'].Value = $h.CpuLoad } else { $script:StatBars['Cpu'].Value = 0 }
 
     $script:StatValues['Uptime'].Text = $h.UptimeText
     $script:StatSubs['Uptime'].Text = ('{0} • {1}' -f $h.OsName, $h.OsBuild)
@@ -108,9 +165,13 @@ function Update-CleanSummary {
     $selCount = 0
     foreach ($def in $script:CleanupDefs) {
         $cb = $script:OptChecks[$def.Key]
-        if ($cb -and $cb.Checked -and $cb.Enabled) { $selCount++ }
+        if (-not $cb -or -not $cb.Checked -or -not $cb.Enabled) { continue }
+        if ($def.Admin -and -not $script:IsAdmin) { continue }
+        $selCount++
+        if ($null -ne $script:LastSizes -and $script:LastSizes.ContainsKey($def.Key) -and $null -ne $script:LastSizes[$def.Key]) {
+            $total += [int64]$script:LastSizes[$def.Key]
+        }
     }
-    foreach ($k in $script:LastSizes.Keys) { if ($script:LastSizes[$k] -gt 0) { $total += [int64]$script:LastSizes[$k] } }
     $script:LblCleanSummary.Text = ('Отмечено категорий: {0}. Всего можно освободить: {1}. Ничего не удаляется без подтверждения.' -f $selCount, (Format-Bytes $total))
 }
 
@@ -147,10 +208,14 @@ function Update-HistoryView {
 function Update-GameView {
     try {
         $pp = Get-ActivePowerPlan
-        $name = $pp.Name
-        if (-not $name -or $name -eq 'Неизвестно') { $name = $pp.Guid }
+        $name = [string]$pp.Name
+        if (-not $name -or $name -eq 'Неизвестно') {
+            if ($pp.Guid) { $name = [string]$pp.Guid } else { $name = 'Неизвестно (не удалось определить)' }
+        }
         $script:PowerPlanLabel.Text = "Текущий план питания: $name"
-    } catch {}
+    } catch {
+        $script:PowerPlanLabel.Text = 'Текущий план питания: Неизвестно (не удалось определить)'
+    }
     Update-RamLabel
 }
 
@@ -165,7 +230,7 @@ function Show-ConfirmClean {
     foreach ($k in $Keys) {
         $def = $map[$k]
         $t = $def.Title
-        if ($def.Admin) { $t += ' (нужны права администратора)'; $adminNeeded = $true }
+        if ($def.Admin -and -not $script:IsAdmin) { $t += ' (нужны права администратора)'; $adminNeeded = $true }
         if ($def.Danger) { $t += ' (БЕЗВОЗВРАТНО)'; $hasDanger = $true }
         $titles += $t
         if ($script:LastSizes.ContainsKey($k)) { $est += [int64]$script:LastSizes[$k] }
@@ -175,22 +240,34 @@ function Show-ConfirmClean {
     if ($adminNeeded -and -not $script:IsAdmin) { $msg += "`r`n`r`nЧасть пунктов требует прав администратора — они будут пропущены." }
     if ($est -gt 0) { $msg += "`r`n`r`nОценка объёма: $(Format-Bytes $est)" }
     $msg += "`r`n`r`nПродолжить?"
-    $ans = [System.Windows.Forms.MessageBox]::Show($msg, 'MultiClean — подтверждение', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+    $ans = [System.Windows.Forms.MessageBox]::Show($script:Form, $msg, 'MultiClean — подтверждение', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
     return ($ans -eq [System.Windows.Forms.DialogResult]::Yes)
 }
 
 function Show-DoneClean {
     param([int64]$Freed, [int]$Ok, [int]$Fail)
-    [System.Windows.Forms.MessageBox]::Show("Очистка завершена.`r`n`r`nОсвобождено: $(Format-Bytes $Freed)`r`nУдалено объектов: $Ok`r`nПропущено (занято или нет прав): $Fail", 'MultiClean', 'OK', 'Information') | Out-Null
+    $msg = "Очистка завершена.`r`n`r`nОсвобождено: $(Format-Bytes $Freed)`r`nУдалено объектов: $Ok"
+    if ($Fail -gt 0) {
+        $msg += "`r`nПропущено: $Fail`r`n`r`nНекоторые файлы не удалось удалить: они защищены системой или используются ею. Перезагрузите компьютер и повторите очистку."
+    }
+    [System.Windows.Forms.MessageBox]::Show($script:Form, $msg, 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
 }
 
 function Set-ButtonsEnabled {
     param([bool]$Enabled)
-    $script:BtnScan.Enabled = $Enabled
-    $script:BtnClean.Enabled = $Enabled
-    $script:BtnOpenTemp.Enabled = $Enabled
+    foreach ($k in @($script:NavButtons.Keys)) {
+        try { $script:NavButtons[$k].Enabled = $Enabled } catch {}
+    }
+    if ($script:BtnScan) { try { $script:BtnScan.Enabled = $Enabled } catch {} }
+    if ($script:BtnClean) { try { $script:BtnClean.Enabled = $Enabled } catch {} }
+    if ($script:BtnOpenTemp) { try { $script:BtnOpenTemp.Enabled = $Enabled } catch {} }
     if ($script:BtnRefreshOverview) { $script:BtnRefreshOverview.Enabled = $Enabled }
     if ($script:BtnClearHistory) { $script:BtnClearHistory.Enabled = $Enabled }
+    if ($script:BtnGameOn) { try { $script:BtnGameOn.Enabled = $Enabled } catch {} }
+    if ($script:BtnGameOff) { try { $script:BtnGameOff.Enabled = $Enabled } catch {} }
+    if ($script:BtnRamTrim) { try { $script:BtnRamTrim.Enabled = $Enabled } catch {} }
+    if ($script:BtnAdmin) { try { $script:BtnAdmin.Enabled = $Enabled } catch {} }
+    if ($script:BtnTheme) { try { $script:BtnTheme.Enabled = $Enabled } catch {} }
 }
 
 function Run-Cleanup {
@@ -201,7 +278,7 @@ function Run-Cleanup {
         if ($cb -and $cb.Checked -and $cb.Enabled) { $chosen += $def.Key }
     }
     if ($chosen.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show('Отметьте хотя бы один пункт для очистки.', 'MultiClean', 'OK', 'Information') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($script:Form, 'Отметьте хотя бы один пункт для очистки.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
         return
     }
     if (-not (Show-ConfirmClean -Keys $chosen)) { return }
@@ -217,40 +294,53 @@ function Run-Cleanup {
     foreach ($k in $chosen) { $names += $map[$k].Title }
     Write-Log ('━━ Начало очистки: ' + ($names -join ', ')) 'head'
     try {
+        try {
+            foreach ($k in $chosen) {
+                $def = $map[$k]
+                $script:LblCleanStatus.Text = "Очищаю: $($def.Title)…"
+                [System.Windows.Forms.Application]::DoEvents()
+                try {
+                    $r = Clear-Category $def
+                    $totalOk += [int]$r.Ok; $totalFail += [int]$r.Fail; $totalFreed += [int64]$r.Bytes
+                    if ($r.Empty) { Write-Log "$($def.Title): уже пусто." 'info' }
+                    elseif ($r.Error) {
+                        $friendly = Get-FriendlyCleanError ([string]$r.Error)
+                        Write-Log ("{0}: удалено {1}, пропущено {2}, освобождено {3}. {4}" -f $def.Title, $r.Ok, $r.Fail, (Format-Bytes $r.Bytes), $friendly) 'warn'
+                    }
+                    else {
+                        $logKind = 'ok'
+                        if ([int]$r.Fail -gt 0 -and [int]$r.Ok -gt 0) { $logKind = 'warn' }
+                        elseif ([int]$r.Fail -gt 0 -and [int]$r.Ok -eq 0) { $logKind = 'err' }
+                        Write-Log ("{0}: удалено {1}, пропущено {2}, освобождено {3}." -f $def.Title, $r.Ok, $r.Fail, (Format-Bytes $r.Bytes)) $logKind
+                    }
+                } catch { Write-Log "$($def.Title): ошибка — $($_.Exception.Message)" 'err' }
+            }
+        } catch { Write-Log ('Очистка прервана: ' + $_.Exception.Message) 'err' }
+
         foreach ($k in $chosen) {
             $def = $map[$k]
-            $script:LblCleanStatus.Text = "Очищаю: $($def.Title)…"
-            [System.Windows.Forms.Application]::DoEvents()
             try {
-                $r = Clear-Category $def
-                $totalOk += [int]$r.Ok; $totalFail += [int]$r.Fail; $totalFreed += [int64]$r.Bytes
-                if ($r.Empty) { Write-Log "$($def.Title): уже пусто." 'info' }
-                elseif ($r.Error) { Write-Log "$($def.Title): ошибка — $($r.Error)" 'err' }
-                else { Write-Log "$($def.Title): удалено $($r.Ok), пропущено $($r.Fail), освобождено $(Format-Bytes $r.Bytes)." 'ok' }
-            } catch { Write-Log "$($def.Title): ошибка — $($_.Exception.Message)" 'err' }
+                $m = Measure-Category $def
+                $script:LastSizes[$k] = [int64]$m.Bytes
+                if ($def.Kind -eq 'recycle' -and $m.Count -eq 0) { $script:OptSizes[$k].Text = 'пусто' }
+                else { $script:OptSizes[$k].Text = Format-Bytes $m.Bytes }
+            } catch {}
+            [System.Windows.Forms.Application]::DoEvents()
         }
-    } catch { Write-Log ('Очистка прервана: ' + $_.Exception.Message) 'err' }
-
-    foreach ($k in $chosen) {
-        $def = $map[$k]
-        try {
-            $m = Measure-Category $def
-            $script:LastSizes[$k] = [int64]$m.Bytes
-            if ($def.Kind -eq 'recycle' -and $m.Count -eq 0) { $script:OptSizes[$k].Text = 'пусто' }
-            else { $script:OptSizes[$k].Text = Format-Bytes $m.Bytes }
-        } catch {}
-        [System.Windows.Forms.Application]::DoEvents()
+        Add-HistoryEntry -Action 'Очистка' -Freed $totalFreed -Ok $totalOk -Fail $totalFail -Details ($names -join ', ')
+        $summary = "Готово! Освобождено: $(Format-Bytes $totalFreed) (объектов: $totalOk, пропущено: $totalFail)"
+        Write-Log ('━━ ' + $summary) 'head'
+        $script:LblCleanStatus.Text = $summary
+        try { Update-CleanSizes; Update-HistoryView } catch {}
+        Show-DoneClean -Freed $totalFreed -Ok $totalOk -Fail $totalFail
+        $script:LastHealthAt = $null
+        $script:Form.BeginInvoke([Action]{
+            try { $null = Refresh-HealthIfStale; Update-Overview; Update-RamLabel } catch {}
+        }) | Out-Null
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
     }
-    Add-HistoryEntry -Action 'Очистка' -Freed $totalFreed -Ok $totalOk -Fail $totalFail -Details ($names -join ', ')
-    $summary = "Готово! Освобождено: $(Format-Bytes $totalFreed) (объектов: $totalOk, пропущено: $totalFail)"
-    Write-Log ('━━ ' + $summary) 'head'
-    $script:LblCleanStatus.Text = $summary
-    $script:Busy = $false
-    Set-ButtonsEnabled $true
-    try { Update-CleanSizes; Update-HistoryView } catch {}
-    Show-DoneClean -Freed $totalFreed -Ok $totalOk -Fail $totalFail
-    try { $script:LastHealth = Get-HealthData; $script:LastHealthAt = Get-Date } catch {}
-    try { Update-Overview } catch {}
 }
 
 function Invoke-Scan {
@@ -260,64 +350,125 @@ function Invoke-Scan {
     $script:LblCleanStatus.Text = 'Сканирую категории…'
     [System.Windows.Forms.Application]::DoEvents()
     try {
-        foreach ($def in $script:CleanupDefs) {
-            $script:OptSizes[$def.Key].Text = '…'
-        }
-        [System.Windows.Forms.Application]::DoEvents()
-        foreach ($def in $script:CleanupDefs) {
-            try {
-                $m = Measure-Category $def
-                $script:LastSizes[$def.Key] = [int64]$m.Bytes
-                $script:OptSizes[$def.Key].Text = Format-Bytes $m.Bytes
-            } catch { $script:LastSizes[$def.Key] = [int64]0 }
+        try {
+            foreach ($def in $script:CleanupDefs) {
+                $script:OptSizes[$def.Key].Text = '…'
+            }
             [System.Windows.Forms.Application]::DoEvents()
+            foreach ($def in $script:CleanupDefs) {
+                if ($def.Admin -and -not $script:IsAdmin) {
+                    $script:OptSizes[$def.Key].Text = 'нужны права администратора'
+                    if ($script:LastSizes.ContainsKey($def.Key)) { $script:LastSizes.Remove($def.Key) }
+                    [System.Windows.Forms.Application]::DoEvents()
+                    continue
+                }
+                try {
+                    $m = Measure-Category $def
+                    $script:LastSizes[$def.Key] = [int64]$m.Bytes
+                    $script:OptSizes[$def.Key].Text = Format-Bytes $m.Bytes
+                } catch {
+                    if ($script:LastSizes.ContainsKey($def.Key)) { $script:LastSizes.Remove($def.Key) }
+                    $script:OptSizes[$def.Key].Text = 'ошибка'
+                }
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+            Write-Log 'Анализ обновлён.' 'ok'
+            $script:LblCleanStatus.Text = 'Готово. Отметьте нужные пункты и нажмите «Очистить выбранное».'
+            Update-CleanSizes
+        } catch {
+            Write-Log ('Ошибка сканирования: ' + $_.Exception.Message) 'err'
+            $script:LblCleanStatus.Text = 'Ошибка сканирования.'
         }
-        Write-Log 'Анализ обновлён.' 'ok'
-        $script:LblCleanStatus.Text = 'Готово. Отметьте нужные пункты и нажмите «Очистить выбранное».'
-        Update-CleanSizes
-    } catch {
-        Write-Log ('Ошибка сканирования: ' + $_.Exception.Message) 'err'
-        $script:LblCleanStatus.Text = 'Ошибка сканирования.'
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
     }
-    $script:Busy = $false
-    Set-ButtonsEnabled $true
 }
 
 function Invoke-GameMode {
-    $res = Set-PowerPlan -Guid $script:PowerPlanHigh
-    if (-not $res.Ok) {
-        $script:LblGameStatus.Text = 'Не удалось переключить план питания (нужны права администратора).'
-        return
+    if ($script:Busy) { return }
+    $script:Busy = $true
+    Set-ButtonsEnabled $false
+    $script:LblGameStatus.Text = 'Включаю игровой режим…'
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $res = Set-PowerPlan -Guid $script:PowerPlanHigh
+        if (-not $res.Ok) {
+            if (-not $script:IsAdmin) {
+                $script:LblGameStatus.Text = 'Не удалось переключить план питания (нужны права администратора).'
+            } else {
+                $script:LblGameStatus.Text = 'Не удалось переключить план питания: ' + $res.Message
+            }
+            Write-Log ('Игровой режим: ошибка переключения плана — ' + $res.Message) 'err'
+            return
+        }
+        $trim = Invoke-RamTrim
+        $script:LblGameStatus.Text = "Игровой режим включён. Освобождено $(Format-Bytes $trim.FreedBytes) RAM."
+        Update-GameView
+        Update-HistoryView
+        Write-Log ("Игровой режим: план «Высокая производительность», освобождено $(Format-Bytes $trim.FreedBytes) RAM.") 'ok'
+        Add-HistoryEntry -Action 'Игровой режим' -Freed $trim.FreedBytes -Ok 1 -Fail 0 -Details 'план питания + RAM'
+        $script:LastHealthAt = $null
+        $script:Form.BeginInvoke([Action]{
+            try { $null = Refresh-HealthIfStale; Update-Overview; Update-RamLabel } catch {}
+        }) | Out-Null
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
     }
-    $trim = Invoke-RamTrim
-    $script:LblGameStatus.Text = "Игровой режим включён. Освобождено $(Format-Bytes $trim.FreedBytes) RAM."
-    Update-GameView
-    Write-Log ("Игровой режим: план «Высокая производительность», освобождено $(Format-Bytes $trim.FreedBytes) RAM.") 'ok'
-    Add-HistoryEntry -Action 'Игровой режим' -Freed $trim.FreedBytes -Ok 1 -Fail 0 -Details 'план питания + RAM'
 }
 
 function Invoke-NormalMode {
-    $res = Set-PowerPlan -Guid $script:PowerPlanBalanced
-    if (-not $res.Ok) {
-        $script:LblGameStatus.Text = 'Не удалось вернуть сбалансированный план питания.'
-        return
+    if ($script:Busy) { return }
+    $script:Busy = $true
+    Set-ButtonsEnabled $false
+    $script:LblGameStatus.Text = 'Возвращаю обычный режим…'
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $res = Set-PowerPlan -Guid $script:PowerPlanBalanced
+        if (-not $res.Ok) {
+            if (-not $script:IsAdmin) { $script:LblGameStatus.Text = 'Не удалось вернуть сбалансированный план питания (нужны права администратора).' }
+            else { $script:LblGameStatus.Text = 'Не удалось вернуть сбалансированный план питания: ' + $res.Message }
+            Write-Log ('Обычный режим: ошибка — ' + $res.Message) 'err'
+            return
+        }
+        $script:LblGameStatus.Text = 'Обычный режим: сбалансированный план питания.'
+        Update-GameView
+        Update-HistoryView
+        Write-Log 'План питания возвращён на «Сбалансированную».' 'ok'
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
     }
-    $script:LblGameStatus.Text = 'Обычный режим: сбалансированный план питания.'
-    Update-GameView
-    Write-Log 'План питания возвращён на «Сбалансированную».' 'ok'
 }
 
 function Invoke-RamFree {
-    $trim = Invoke-RamTrim
-    $script:LblRamStatus.Text = ("Освобождено {0} RAM, затронуто процессов: {1}." -f (Format-Bytes $trim.FreedBytes), $trim.Trimmed)
-    Update-RamLabel
-    Write-Log ("Освобождение RAM: {0}, процессов: {1}." -f (Format-Bytes $trim.FreedBytes), $trim.Trimmed) 'ok'
-    Add-HistoryEntry -Action 'Освобождение RAM' -Freed $trim.FreedBytes -Ok $trim.Trimmed -Fail 0 -Details 'EmptyWorkingSet'
+    if ($script:Busy) { return }
+    $script:Busy = $true
+    Set-ButtonsEnabled $false
+    $script:LblRamStatus.Text = 'Освобождаю память…'
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $trim = Invoke-RamTrim
+        $script:LblRamStatus.Text = ("Освобождено {0} RAM, затронуто процессов: {1}." -f (Format-Bytes $trim.FreedBytes), $trim.Trimmed)
+        Update-RamLabel
+        Update-HistoryView
+        Write-Log ("Освобождение RAM: {0}, процессов: {1}." -f (Format-Bytes $trim.FreedBytes), $trim.Trimmed) 'ok'
+        Add-HistoryEntry -Action 'Освобождение RAM' -Freed $trim.FreedBytes -Ok $trim.Trimmed -Fail 0 -Details 'EmptyWorkingSet'
+        $script:LastHealthAt = $null
+        $script:Form.BeginInvoke([Action]{
+            try { $null = Refresh-HealthIfStale; Update-Overview; Update-RamLabel } catch {}
+        }) | Out-Null
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
+    }
 }
 
 function Start-OverviewTimer {
+    if ($script:OverviewTimer) { return }
     $script:OverviewTimer = New-Object System.Windows.Forms.Timer
-    $script:OverviewTimer.Interval = 2000
+    $script:OverviewTimer.Interval = 1000
     $script:OverviewTimer.Add_Tick({
         if ($script:Busy) { return }
         try {
@@ -338,88 +489,180 @@ function Start-OverviewTimer {
 }
 
 $script:BtnAdmin.Add_Click({
+    if ($script:Busy) { return }
+    $launcher = [string]$env:MULTICLEAN_LAUNCHER
+    $useLauncher = ($launcher -ne '' -and (Test-Path -LiteralPath $launcher))
+    if (-not $useLauncher -and -not $script:ScriptPath) {
+        try { if ($MyInvocation.MyCommand -and $MyInvocation.MyCommand.Path) { $script:ScriptPath = $MyInvocation.MyCommand.Path } } catch {}
+    }
+    if (-not $useLauncher -and -not $script:ScriptPath) {
+        [System.Windows.Forms.MessageBox]::Show($script:Form, 'Не удалось определить путь для перезапуска.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        return
+    }
     try {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',"`"$($script:ScriptPath)`"" -Verb RunAs -ErrorAction Stop | Out-Null
+        if ($useLauncher) {
+            Start-Process -FilePath $launcher -Verb RunAs -ErrorAction Stop | Out-Null
+        } else {
+            $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+            Start-Process -FilePath $psExe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$($script:ScriptPath)`"" -Verb RunAs -ErrorAction Stop | Out-Null
+        }
         $script:Form.Close()
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Запуск от администратора отменён или не удался.", 'MultiClean', 'OK', 'Information') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($script:Form, 'Запуск от администратора отменён или не удался.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
     }
 })
 
-$script:NavButtons['overview'].Add_Click({ Set-Page 'overview' })
-$script:NavButtons['cleanup'].Add_Click({ Set-Page 'cleanup' })
-$script:NavButtons['optimize'].Add_Click({ Set-Page 'optimize' })
-$script:NavButtons['history'].Add_Click({ Set-Page 'history' })
+$script:NavButtons['overview'].Add_Click({ if (-not $script:Busy) { Set-Page 'overview' } })
+$script:NavButtons['cleanup'].Add_Click({ if (-not $script:Busy) { Set-Page 'cleanup' } })
+$script:NavButtons['optimize'].Add_Click({ if (-not $script:Busy) { Set-Page 'optimize' } })
+$script:NavButtons['history'].Add_Click({ if (-not $script:Busy) { Set-Page 'history' } })
 
 $script:BtnTheme.Add_Click({
+    if ($script:Busy) { return }
     $script:DarkTheme = -not $script:DarkTheme
     Save-Settings
     Apply-Theme
+    Update-Badge
+    Render-Log
     try { Update-Overview } catch {}
 })
 
 $script:BtnRefreshOverview.Add_Click({
     if ($script:Busy) { return }
     $script:Busy = $true
+    Set-ButtonsEnabled $false
     $script:LblOverviewUpdated.Text = 'Идёт анализ…'
     [System.Windows.Forms.Application]::DoEvents()
     try {
         $script:LastHealth = Get-HealthData
         $script:LastHealthAt = Get-Date
         Update-Overview
-    } catch { }
-    $script:Busy = $false
-    try { Update-Overview } catch {}
+    } catch { Write-Log ('Ошибка анализа: ' + $_.Exception.Message) 'err' }
+    finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
+    }
 })
 
-$script:BtnScan.Add_Click({ Invoke-Scan })
-$script:BtnClean.Add_Click({ Run-Cleanup })
-$script:BtnOpenTemp.Add_Click({ try { Start-Process 'explorer.exe' -ArgumentList $env:TEMP } catch {} })
-$script:BtnGameOn.Add_Click({ Invoke-GameMode })
-$script:BtnGameOff.Add_Click({ Invoke-NormalMode })
-$script:BtnRamTrim.Add_Click({ Invoke-RamFree })
+$script:BtnScan.Add_Click({ if (-not $script:Busy) { Invoke-Scan } })
+$script:BtnClean.Add_Click({ if (-not $script:Busy) { Run-Cleanup } })
+$script:BtnOpenTemp.Add_Click({
+    if ($script:Busy) { return }
+    try { Start-Process 'explorer.exe' -ArgumentList "`"$env:TEMP`"" } catch {}
+})
+$script:BtnGameOn.Add_Click({ if (-not $script:Busy) { Invoke-GameMode } })
+$script:BtnGameOff.Add_Click({ if (-not $script:Busy) { Invoke-NormalMode } })
+$script:BtnRamTrim.Add_Click({ if (-not $script:Busy) { Invoke-RamFree } })
 $script:BtnClearHistory.Add_Click({
     if ($script:Busy) { return }
-    try { Clear-HistoryFile; Update-HistoryView } catch {}
+    $ans = [System.Windows.Forms.MessageBox]::Show($script:Form, 'Удалить историю очисток? Это действие необратимо.', 'MultiClean — подтверждение', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $script:Busy = $true
+    Set-ButtonsEnabled $false
+    try {
+        Clear-HistoryFile
+        $stillExists = $false
+        try { if ($script:HistoryPath) { $stillExists = Test-Path -LiteralPath $script:HistoryPath } } catch {}
+        if ($stillExists) {
+            Write-Log 'Не удалось удалить файл истории — он занят или защищён.' 'err'
+            [System.Windows.Forms.MessageBox]::Show($script:Form, 'Не удалось удалить историю: файл занят или защищён.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        } else {
+            Write-Log 'История очисток удалена.' 'ok'
+        }
+        Update-HistoryView
+    } catch {
+        Write-Log ('Не удалось очистить историю: ' + $_.Exception.Message) 'err'
+        [System.Windows.Forms.MessageBox]::Show($script:Form, 'Не удалось очистить историю.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
+    }
 })
 
 $script:Form.Add_FormClosing({
     param($s, $e)
-    if ($script:Busy) { $e.Cancel = $true; return }
-    try { if ($script:OverviewTimer) { $script:OverviewTimer.Stop() } } catch {}
+    if ($script:Busy) {
+        $e.Cancel = $true
+        try { $script:LblCleanStatus.Text = 'Идёт операция, пожалуйста подождите…' } catch {}
+        try { $script:Form.Activate() } catch {}
+        [System.Windows.Forms.MessageBox]::Show($script:Form, 'Идёт операция. Дождитесь её завершения, затем закройте окно.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        return
+    }
+    try { if ($script:OverviewTimer) { $script:OverviewTimer.Stop(); $script:OverviewTimer.Dispose(); $script:OverviewTimer = $null } } catch {}
 })
 
 $script:Form.Add_Shown({
     try { $script:Form.WindowState = 'Normal'; $script:Form.BringToFront(); $script:Form.Activate() } catch {}
+    Update-Badge
     if ($script:IsAdmin) {
-        $script:Badge.Text = '● Администратор'
-        $script:Badge.ForeColor = Get-ThemeColor 'Green'
-        $script:BtnAdmin.Visible = $false
         Write-Log 'Запущено с правами администратора — доступны все пункты очистки.' 'ok'
     } else {
-        $script:Badge.Text = '● Обычные права'
-        $script:Badge.ForeColor = Get-ThemeColor 'Yellow'
         Write-Log 'Запущено от имени пользователя. Пункты с пометкой «нужен администратор» отключены — нажмите кнопку вверху, чтобы перезапустить MultiClean с правами.' 'warn'
     }
     Write-Log 'Ничего не удаляется без вашего подтверждения.' 'info'
-    $script:LastHealthAt = Get-Date
+
+    $drive = Get-DriveStats
+    $mem = Get-MemoryInfo
+    $up = Get-UptimeInfo
+    $os = Get-OsInfo
+    $cpuQuick = $null
+    try { $c = [MultiCleanNative]::GetCpuLoad(); if ($c -ge 0) { $cpuQuick = [int][math]::Round($c) } } catch {}
+    $quickFreePct = 0
+    if ($drive.Total -gt 0) { $quickFreePct = [int][math]::Round($drive.Free / $drive.Total * 100) }
+    $quickUsedPct = 100 - $quickFreePct
+
+    $quick = [pscustomobject]@{
+        Score = 0; Status = 'Анализ…'; Recommendations = @('Анализ системы выполняется…')
+        DiskTotal = $drive.Total; DiskFree = $drive.Free; DiskFreePct = $quickFreePct
+        DiskModel = ''; DiskMedia = ''
+        RamTotal = $mem.Total; RamUsed = $mem.Used; RamPct = $mem.Pct
+        CpuName = ''; CpuCores = 0; CpuThreads = 0; CpuSpeedMhz = 0; CpuLoad = $cpuQuick
+        GpuNames = ''; OsName = $os.Name; OsBuild = $os.Build; LastUpdate = ''
+        UptimeSeconds = $up.Seconds; UptimeText = $up.Text; UptimeDays = $up.Days
+        Defender = $null; Firewall = $null; PendingReboot = $false; WindowsOld = $false
+        Network = ''; TopProcesses = @()
+    }
+    $script:LastHealth = $quick
+    $script:LastHealthAt = $null
     try {
-        $script:LastHealth = Get-HealthData
-        $script:LastHealthAt = Get-Date
-        Update-Overview
+        $script:StatValues['Disk'].Text = ('{0:N1} ГБ' -f ($drive.Free / 1GB))
+        $script:StatSubs['Disk'].Text = ('свободно из {0:N0} ГБ • занято {1}%' -f ($drive.Total / 1GB), $quickUsedPct)
+        $script:StatBars['Disk'].Value = $quickUsedPct
+        $script:StatValues['Ram'].Text = ('{0:N1} ГБ' -f $mem.Used)
+        $script:StatSubs['Ram'].Text = ('используется из {0:N1} ГБ • {1}%' -f $mem.Total, $mem.Pct)
+        $script:StatBars['Ram'].Value = $mem.Pct
+        if ($null -ne $cpuQuick) { $script:StatValues['Cpu'].Text = "$cpuQuick%"; $script:StatBars['Cpu'].Value = $cpuQuick }
+        else { $script:StatValues['Cpu'].Text = '—'; $script:StatBars['Cpu'].Value = 0 }
+        $script:StatSubs['Cpu'].Text = 'текущая загрузка процессора'
+        $script:StatValues['Uptime'].Text = $up.Text
+        $script:StatSubs['Uptime'].Text = ('{0} • {1}' -f $os.Name, $os.Build)
+        $script:Gauge.Value = 0
+        $script:Gauge.Caption = 'Анализ…'
+        $script:DetailsBox.Text = 'Анализ системы выполняется…'
+        $script:RecsBox.Text = 'Анализ системы выполняется…'
+        $script:LblOverviewUpdated.Text = 'Идёт анализ…'
         Update-GameView
         Update-HistoryView
-    } catch { Write-Log ('Ошибка анализа: ' + $_.Exception.Message) 'err' }
+    } catch {}
+
     $script:Form.BeginInvoke([Action]{
         try {
+            try {
+                $script:LastHealth = Get-HealthData
+            } catch { Write-Log ('Ошибка анализа: ' + $_.Exception.Message) 'err' }
+            $script:LastHealthAt = Get-Date
+            try { Update-Overview } catch {}
             Set-Page 'overview'
             Start-OverviewTimer
             try {
                 $m = Get-MemoryInfo
-                $script:Chart.AddSample([double]$hLoad, [double]$m.Pct)
+                $cpu0 = $null
+                if ($script:LastHealth -and $null -ne $script:LastHealth.CpuLoad) { $cpu0 = [double]$script:LastHealth.CpuLoad }
+                if ($null -ne $cpu0) { $script:Chart.AddSample($cpu0, [double]$m.Pct) }
             } catch {}
             Invoke-Scan
-        } catch {}
+        } catch { Write-Log ('Ошибка первичной загрузки: ' + $_.Exception.Message) 'err' }
     }) | Out-Null
 })
 

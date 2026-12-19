@@ -49,7 +49,7 @@ public static class MultiCleanNative
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr hObject);
-    [DllImport("psapi.dll")] private static extern bool EmptyWorkingSet(IntPtr hProcess);
+    [DllImport("kernel32.dll", EntryPoint = "K32EmptyWorkingSet")] private static extern bool EmptyWorkingSet(IntPtr hProcess);
 
     private static bool _cpuStarted = false;
     private static ulong _prevIdle = 0;
@@ -83,11 +83,18 @@ public static class MultiCleanNative
         {
             ulong idle, total;
             if (!ReadSystemTimes(out idle, out total)) return -1;
-            if (!_cpuStarted || total <= _prevTotal || (DateTime.UtcNow - _prevCpuAt).TotalMilliseconds < 50)
+            DateTime now = DateTime.UtcNow;
+            double elapsed = (now - _prevCpuAt).TotalMilliseconds;
+            if (!_cpuStarted || total < _prevTotal || idle < _prevIdle || elapsed > 1000.0 || elapsed < 50.0)
             {
-                InitCpu();
+                _prevIdle = idle; _prevTotal = total; _prevCpuAt = now; _cpuStarted = true;
                 System.Threading.Thread.Sleep(100);
                 if (!ReadSystemTimes(out idle, out total)) return -1;
+            }
+            if (total <= _prevTotal || idle < _prevIdle)
+            {
+                _prevIdle = idle; _prevTotal = total; _prevCpuAt = DateTime.UtcNow; _cpuStarted = true;
+                return -1;
             }
             ulong dIdle = idle - _prevIdle;
             ulong dTotal = total - _prevTotal;
@@ -123,7 +130,10 @@ public static class MultiCleanNative
     {
         long freed = 0;
         int count = 0;
-        Process[] procs = Process.GetProcesses();
+        int selfId = -1;
+        try { using (Process self = Process.GetCurrentProcess()) { selfId = self.Id; } } catch { }
+        Process[] procs = null;
+        try { procs = Process.GetProcesses(); } catch { procs = new Process[0]; }
         try
         {
             for (int i = 0; i < procs.Length; i++)
@@ -132,7 +142,7 @@ public static class MultiCleanNative
                 IntPtr h = IntPtr.Zero;
                 try
                 {
-                    if (p.Id <= 4) continue;
+                    if (p.Id <= 4 || p.Id == selfId) continue;
                     long before = p.WorkingSet64;
                     if (before < 8388608L) continue;
                     h = OpenProcess(0x0400 | 0x0100, false, p.Id);
@@ -175,6 +185,7 @@ public static class MultiCleanNative
                     try
                     {
                         FileInfo fi = new FileInfo(files[i]);
+                        if ((fi.Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint) continue;
                         stat.Bytes += fi.Length;
                         stat.Count++;
                     }
@@ -200,6 +211,53 @@ public static class MultiCleanNative
         return stat;
     }
 
+    public static MultiCleanDirStat ScanOldFiles(string path, DateTime cutoffUtc)
+    {
+        MultiCleanDirStat stat = new MultiCleanDirStat();
+        if (string.IsNullOrEmpty(path) || !Directory.Exists(path)) return stat;
+        Stack<string> stack = new Stack<string>();
+        stack.Push(path);
+        while (stack.Count > 0)
+        {
+            string dir = stack.Pop();
+            FileInfo[] files = null;
+            try { files = new DirectoryInfo(dir).GetFiles(); } catch { files = null; }
+            if (files != null)
+            {
+                for (int i = 0; i < files.Length; i++)
+                {
+                    try
+                    {
+                        FileInfo fi = files[i];
+                        if ((fi.Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint) continue;
+                        if (fi.LastWriteTimeUtc < cutoffUtc)
+                        {
+                            stat.Bytes += fi.Length;
+                            stat.Count++;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            DirectoryInfo[] subs = null;
+            try { subs = new DirectoryInfo(dir).GetDirectories(); } catch { subs = null; }
+            if (subs != null)
+            {
+                for (int i = 0; i < subs.Length; i++)
+                {
+                    try
+                    {
+                        DirectoryInfo di = subs[i];
+                        if ((di.Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint) continue;
+                        stack.Push(di.FullName);
+                    }
+                    catch { }
+                }
+            }
+        }
+        return stat;
+    }
+
     public static MultiCleanDirStat ScanTemp(string path, DateTime cutoffUtc)
     {
         MultiCleanDirStat stat = new MultiCleanDirStat();
@@ -212,10 +270,10 @@ public static class MultiCleanNative
             try
             {
                 DirectoryInfo d = dirs[i];
+                if ((d.Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint) continue;
                 if (d.LastWriteTimeUtc < cutoffUtc)
                 {
                     stat.Count++;
-                    if ((d.Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint) continue;
                     MultiCleanDirStat sub = ScanDirectory(d.FullName);
                     stat.Bytes += sub.Bytes;
                 }
@@ -229,6 +287,7 @@ public static class MultiCleanNative
             try
             {
                 FileInfo f = files[i];
+                if ((f.Attributes & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint) continue;
                 if (f.LastWriteTimeUtc < cutoffUtc)
                 {
                     stat.Count++;
@@ -251,28 +310,51 @@ $ErrorActionPreference = 'Stop'
 
 if (-not $SelfTest) {
     try {
-        $h = [MultiCleanNative]::GetConsoleWindow()
-        if ($h -ne [IntPtr]::Zero) { [void][MultiCleanNative]::ShowWindow($h, 0) }
+        if (-not $env:WT_SESSION) {
+            $h = [MultiCleanNative]::GetConsoleWindow()
+            if ($h -ne [IntPtr]::Zero) { [void][MultiCleanNative]::ShowWindow($h, 0) }
+        }
     } catch {}
 }
 
 function Format-Bytes([double]$b) {
+    if ([double]::IsNaN($b) -or [double]::IsInfinity($b) -or $b -lt 0) { $b = 0 }
     if ($b -ge 1GB) { return ('{0:N2} ГБ' -f ($b / 1GB)) }
     if ($b -ge 1MB) {
         if ($b -lt 100MB) { return ('{0:N1} МБ' -f ($b / 1MB)) }
+        if ([math]::Round($b / 1MB, 0) -ge 1024) { return ('{0:N2} ГБ' -f ($b / 1GB)) }
         return ('{0:N0} МБ' -f ($b / 1MB))
     }
-    if ($b -ge 1KB) { return ('{0:N0} КБ' -f ($b / 1KB)) }
-    return ('{0} Б' -f [int]$b)
+    if ($b -ge 1KB) {
+        if ([math]::Round($b / 1KB, 0) -ge 1024) { return ('{0:N1} МБ' -f ($b / 1MB)) }
+        return ('{0:N0} КБ' -f ($b / 1KB))
+    }
+    if ([math]::Round($b, 0) -ge 1024) { return ('{0:N0} КБ' -f ($b / 1KB)) }
+    return ('{0} Б' -f [int][math]::Round($b, 0))
+}
+
+function Get-SystemDriveRoot {
+    $sys = 'C:'
+    try {
+        if ($env:SystemDrive -and $env:SystemDrive.Trim()) { $sys = $env:SystemDrive.Trim() }
+    } catch {}
+    $sys = $sys.TrimEnd('\')
+    if ($sys -notmatch '^[A-Za-z]:$') { $sys = $sys.Substring(0, 1) + ':' }
+    return $sys
 }
 
 function Get-DriveStats {
+    $letter = 'C'
     try {
-        $d = New-Object System.IO.DriveInfo('C')
+        $sys = Get-SystemDriveRoot
+        if ($sys.Length -ge 1) { $letter = $sys.Substring(0, 1) }
+    } catch {}
+    try {
+        $d = New-Object System.IO.DriveInfo($letter)
         return [pscustomobject]@{ Total = [int64]$d.TotalSize; Free = [int64]$d.AvailableFreeSpace }
     } catch {
         try {
-            $drv = Get-PSDrive -Name C
+            $drv = Get-PSDrive -Name $letter
             return [pscustomobject]@{ Total = [int64]($drv.Used + $drv.Free); Free = [int64]$drv.Free }
         } catch {
             return [pscustomobject]@{ Total = [int64]0; Free = [int64]0 }
@@ -281,28 +363,41 @@ function Get-DriveStats {
 }
 
 function Get-OsInfo {
+    $name = 'Windows'
+    $build = ''
     try {
-        $reg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
-        $name = [string]$reg.ProductName
+        $reg = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction Stop
+        $prod = [string]$reg.ProductName
+        if (-not [string]::IsNullOrWhiteSpace($prod)) { $name = $prod.Trim() }
         $buildNum = 0
-        if ($null -ne $reg.CurrentBuildNumber) { $buildNum = [int]$reg.CurrentBuildNumber }
-        elseif ($reg.CurrentBuild) { $buildNum = [int]$reg.CurrentBuild }
+        $cbn = [string]$reg.CurrentBuildNumber
+        if (-not [string]::IsNullOrWhiteSpace($cbn)) { [void][int]::TryParse($cbn.Trim(), [ref]$buildNum) }
+        if ($buildNum -le 0) {
+            $cb = [string]$reg.CurrentBuild
+            if (-not [string]::IsNullOrWhiteSpace($cb)) { [void][int]::TryParse($cb.Trim(), [ref]$buildNum) }
+        }
+        if ($buildNum -le 0) {
+            try { $buildNum = [Environment]::OSVersion.Version.Build } catch { $buildNum = 0 }
+        }
         if ($buildNum -ge 22000 -and $name -match 'Windows 10') { $name = $name -replace 'Windows 10', 'Windows 11' }
         $ubr = 0
-        if ($null -ne $reg.UBR) { $ubr = [int]$reg.UBR }
-        $build = ''
-        if ($reg.CurrentBuild) { $build = "$($reg.CurrentBuild).$ubr" } else { $build = "$buildNum.$ubr" }
-        return [pscustomobject]@{ Name = $name; Build = $build }
-    } catch {
-        return [pscustomobject]@{ Name = 'Windows'; Build = '' }
-    }
+        $ubrStr = [string]$reg.UBR
+        if (-not [string]::IsNullOrWhiteSpace($ubrStr)) { [void][int]::TryParse($ubrStr.Trim(), [ref]$ubr) }
+        if ($buildNum -gt 0) { $build = "$buildNum.$ubr" }
+    } catch {}
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = 'Windows' }
+    return [pscustomobject]@{ Name = $name; Build = $build }
 }
 
 function Get-CpuName {
     try {
-        $v = (Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction Stop).ProcessorNameString
-        return (($v -replace '\s+', ' ').Trim())
-    } catch { return 'Неизвестно' }
+        $v = [string](Get-ItemProperty 'HKLM:\HARDWARE\DESCRIPTION\System\CentralProcessor\0' -ErrorAction Stop).ProcessorNameString
+        if (-not [string]::IsNullOrWhiteSpace($v)) {
+            $v = ($v -replace '\s+', ' ').Trim()
+            if ($v) { return $v }
+        }
+    } catch {}
+    return 'Неизвестно'
 }
 
 function Get-GpuNames {
@@ -329,7 +424,7 @@ function Get-MemoryInfo {
     } catch {}
     if ($total -le 0) {
         try {
-            $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+            $os = Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 4 -ErrorAction Stop
             $total = [double]$os.TotalVisibleMemorySize / 1MB
             $used = ([double]$os.TotalVisibleMemorySize - [double]$os.FreePhysicalMemory) / 1MB
         } catch {}
@@ -344,7 +439,7 @@ function Get-UptimeInfo {
     try { $sec = [MultiCleanNative]::GetUptimeSeconds() } catch {}
     if ($sec -le 0) {
         try {
-            $up = (Get-Date) - (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+            $up = (Get-Date) - (Get-CimInstance Win32_OperatingSystem -OperationTimeoutSec 4 -ErrorAction Stop).LastBootUpTime
             $sec = [int64]$up.TotalSeconds
         } catch { $sec = 0 }
     }
@@ -357,23 +452,64 @@ function Get-UptimeInfo {
 
 function Get-NetworkSummary {
     try {
-        $nics = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { $_.OperationalStatus -eq 'Up' -and $_.NetworkInterfaceType -ne 'Loopback' -and $_.NetworkInterfaceType -ne 'Tunnel' }
-        foreach ($nic in @($nics)) {
-            $ip = ''
+        $all = [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()
+        $bestNic = $null; $bestIp = ''; $bestSpeed = 0.0; $bestScore = [int]::MinValue
+        foreach ($nic in @($all)) {
             try {
+                if ($nic.OperationalStatus -ne [System.Net.NetworkInformation.OperationalStatus]::Up) { continue }
+                $t = $nic.NetworkInterfaceType
+                if ($t -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Loopback -or $t -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Tunnel) { continue }
                 $props = $nic.GetIPProperties()
-                $addr = $props.UnicastAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' } | Select-Object -First 1
-                if ($addr) { $ip = $addr.Address.IPAddressToString }
+                $ip = ''
+                foreach ($ua in @($props.UnicastAddresses)) {
+                    try {
+                        if ($ua.Address.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { continue }
+                        $s = $ua.Address.IPAddressToString
+                        if ($s -like '169.254.*' -or $s -like '127.*') { continue }
+                        $ip = $s; break
+                    } catch {}
+                }
+                if (-not $ip) { continue }
+                $hasGw = $false
+                foreach ($gw in @($props.GatewayAddresses)) {
+                    try {
+                        if ($gw.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and -not $gw.Address.Equals([System.Net.IPAddress]::Any)) { $hasGw = $true; break }
+                    } catch {}
+                }
+                $hasDns = $false
+                foreach ($dns in @($props.DnsAddresses)) {
+                    try { if ($dns.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork) { $hasDns = $true; break } } catch {}
+                }
+                $desc = ''
+                try { $desc = [string]$nic.Description } catch {}
+                $isVirtual = $desc -match 'Virtual|Hyper-V|VMware|VirtualBox|TAP-|TAP |TUN|VPN|Loopback|Pseudo|WAN Miniport|Bluetooth|Npcap|Kaspersky|ZeroTier|Tailscale|Hamachi'
+                $score = 0
+                if ($hasGw) { $score += 100 }
+                if ($hasDns) { $score += 10 }
+                if ($t -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Ethernet -or $t -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Wireless80211) { $score += 20 }
+                if ($isVirtual) { $score -= 80 }
+                $speed = 0.0
+                try { $speed = [double]$nic.Speed } catch {}
+                if ($speed -gt 0 -and $speed -lt 1e15) { $score += [int][math]::Min(5.0, $speed / 1e9) }
+                if ($score -gt $bestScore) {
+                    $bestScore = $score; $bestNic = $nic; $bestIp = $ip; $bestSpeed = $speed
+                }
             } catch {}
-            if (-not $ip) { continue }
+        }
+        if ($null -ne $bestNic) {
             $mbps = 0
-            try { $mbps = [math]::Round($nic.Speed / 1MB) } catch {}
-            $name = $nic.Name
-            if ($nic.NetworkInterfaceType -eq 'Wireless80211') { $name = 'Wi-Fi' }
-            elseif ($nic.NetworkInterfaceType -eq 'Ethernet') { $name = 'Ethernet' }
+            if ($bestSpeed -gt 0 -and $bestSpeed -lt 1e15) { $mbps = [int][math]::Round($bestSpeed / 1000000.0) }
+            $name = ''
+            try { $name = [string]$bestNic.Name } catch {}
+            if ([string]::IsNullOrWhiteSpace($name)) {
+                try { $name = [string]$bestNic.Description } catch {}
+            }
+            if ([string]::IsNullOrWhiteSpace($name)) { $name = 'Сеть' }
+            if ($bestNic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Wireless80211) { $name = 'Wi-Fi' }
+            elseif ($bestNic.NetworkInterfaceType -eq [System.Net.NetworkInformation.NetworkInterfaceType]::Ethernet) { $name = 'Ethernet' }
             $sp = ''
             if ($mbps -gt 0) { $sp = " • $mbps Мбит/с" }
-            return "$name • $ip$sp"
+            return "$name • $bestIp$sp"
         }
     } catch {}
     return 'Нет активных подключений'
@@ -391,7 +527,98 @@ function Get-TopProcesses {
     return $rows
 }
 
+function Get-SystemDiskInfo {
+    $res = [pscustomobject]@{ Model = ''; Media = '' }
+    $sys = Get-SystemDriveRoot
+    $driveId = ''
+    try {
+        $ld = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='$sys'" -OperationTimeoutSec 4 -ErrorAction Stop | Select-Object -First 1
+        if ($ld) {
+            $partId = ''
+            $ldLinks = @()
+            try { $ldLinks = @(Get-CimInstance -ClassName Win32_LogicalDiskToPartition -OperationTimeoutSec 4 -ErrorAction Stop) } catch { $ldLinks = @() }
+            foreach ($rel in $ldLinks) {
+                try {
+                    if ([string]$rel.Dependent.DeviceID -eq $sys) { $partId = [string]$rel.Antecedent.DeviceID; break }
+                } catch {}
+            }
+            if ($partId) {
+                $drLinks = @()
+                try { $drLinks = @(Get-CimInstance -ClassName Win32_DiskDriveToDiskPartition -OperationTimeoutSec 4 -ErrorAction Stop) } catch { $drLinks = @() }
+                foreach ($rel2 in $drLinks) {
+                    try {
+                        if ([string]$rel2.Dependent.DeviceID -eq $partId) { $driveId = [string]$rel2.Antecedent.DeviceID; break }
+                    } catch {}
+                }
+            }
+            if ($driveId) {
+                $dd = Get-CimInstance -ClassName Win32_DiskDrive -Filter "DeviceID='$driveId'" -OperationTimeoutSec 4 -ErrorAction Stop | Select-Object -First 1
+                if ($dd) { $res.Model = [string]$dd.Model; $res.Media = [string]$dd.MediaType }
+            }
+        }
+    } catch {}
+    if (-not $res.Model -and -not $res.Media) {
+        try {
+            $dd = Get-CimInstance -ClassName Win32_DiskDrive -OperationTimeoutSec 4 -ErrorAction Stop | Sort-Object Size -Descending | Select-Object -First 1
+            if ($dd) { $res.Model = [string]$dd.Model; $res.Media = [string]$dd.MediaType }
+        } catch {}
+    }
+    return $res
+}
+
+$script:HealthStaticCache = $null
+$script:HealthStaticAt = [datetime]::MinValue
+
+function Get-HealthStaticInfo {
+    $now = Get-Date
+    try {
+        if ($null -ne $script:HealthStaticCache -and ($now - $script:HealthStaticAt).TotalMinutes -lt 10) {
+            return $script:HealthStaticCache
+        }
+    } catch {}
+    $os = Get-OsInfo
+    $cpuName = Get-CpuName
+    $cpuCores = 0; $cpuThreads = 0; $cpuSpeed = 0
+    try {
+        $procs = @(Get-CimInstance -ClassName Win32_Processor -OperationTimeoutSec 4 -ErrorAction Stop)
+        foreach ($proc in $procs) {
+            if ($null -eq $proc) { continue }
+            try { $cpuCores += [int]$proc.NumberOfCores } catch {}
+            try { $cpuThreads += [int]$proc.NumberOfLogicalProcessors } catch {}
+            try {
+                $sp = [int]$proc.MaxClockSpeed
+                if ($sp -gt $cpuSpeed) { $cpuSpeed = $sp }
+            } catch {}
+        }
+    } catch {}
+    if ($cpuThreads -le 0) {
+        try { $cpuThreads = [Environment]::ProcessorCount } catch { $cpuThreads = 0 }
+    }
+    if ($cpuCores -le 0 -and $cpuThreads -gt 0) {
+        $cpuCores = [int][math]::Max(1, [math]::Ceiling($cpuThreads / 2.0))
+    }
+    $gpuNames = Get-GpuNames
+    $diskInfo = Get-SystemDiskInfo
+    $lastUpdate = ''
+    try {
+        $qf = Get-CimInstance -ClassName Win32_QuickFixEngineering -OperationTimeoutSec 4 -ErrorAction Stop | Sort-Object InstalledOn -Descending | Select-Object -First 1
+        if ($qf) { $lastUpdate = [string]$qf.HotFixID }
+    } catch {}
+    $info = [pscustomobject]@{
+        OsName = $os.Name; OsBuild = $os.Build
+        CpuName = $cpuName; CpuCores = $cpuCores; CpuThreads = $cpuThreads; CpuSpeedMhz = $cpuSpeed
+        GpuNames = $gpuNames
+        DiskModel = $diskInfo.Model; DiskMedia = $diskInfo.Media
+        LastUpdate = $lastUpdate
+    }
+    $script:HealthStaticCache = $info
+    $script:HealthStaticAt = $now
+    return $info
+}
+
 function Get-HealthData {
+    $sysDrive = Get-SystemDriveRoot
+    $sysLetter = $sysDrive.TrimEnd(':')
     $disk = Get-DriveStats
     $mem = Get-MemoryInfo
     $cpuLoad = $null
@@ -399,53 +626,96 @@ function Get-HealthData {
         $c = [MultiCleanNative]::GetCpuLoad()
         if ($c -ge 0) { $cpuLoad = [int][math]::Round($c) }
     } catch {}
-    $os = Get-OsInfo
-    $uptime = Get-UptimeInfo
-    $cpuName = Get-CpuName
-    $cpuCores = 0; $cpuThreads = 0; $cpuSpeed = 0
-    try {
-        $proc = Get-CimInstance Win32_Processor -ErrorAction Stop | Select-Object -First 1
-        if ($proc) {
-            $cpuCores = [int]$proc.NumberOfCores
-            $cpuThreads = [int]$proc.NumberOfLogicalProcessors
-            $cpuSpeed = [int]$proc.MaxClockSpeed
-            if ($null -eq $cpuLoad -and $null -ne $proc.LoadPercentage) { $cpuLoad = [int]$proc.LoadPercentage }
+    $static = $null
+    try { $static = Get-HealthStaticInfo } catch {}
+    if ($null -eq $static) {
+        $static = [pscustomobject]@{
+            OsName = 'Windows'; OsBuild = ''; CpuName = 'Неизвестно'; CpuCores = 0; CpuThreads = 0; CpuSpeedMhz = 0
+            GpuNames = 'Неизвестно'; DiskModel = ''; DiskMedia = ''; LastUpdate = ''
         }
-    } catch {}
-    if ($cpuCores -le 0) {
-        $cpuThreads = [Environment]::ProcessorCount
-        $cpuCores = [int][math]::Max(1, [math]::Ceiling($cpuThreads / 2.0))
     }
-    $gpuNames = Get-GpuNames
-    $diskModel = ''; $diskMedia = ''
-    try {
-        $dd = Get-CimInstance Win32_DiskDrive -ErrorAction Stop | Sort-Object Size -Descending | Select-Object -First 1
-        if ($dd) { $diskModel = [string]$dd.Model; $diskMedia = [string]$dd.MediaType }
-    } catch {}
-    $lastUpdate = ''
-    try {
-        $qf = Get-CimInstance Win32_QuickFixEngineering -ErrorAction Stop | Sort-Object InstalledOn -Descending | Select-Object -First 1
-        if ($qf) { $lastUpdate = [string]$qf.HotFixID }
-    } catch {}
+    $uptime = Get-UptimeInfo
+    if ($null -eq $cpuLoad) {
+        try {
+            $liveProcs = @(Get-CimInstance -ClassName Win32_Processor -OperationTimeoutSec 4 -ErrorAction Stop)
+            $loadSum = 0; $loadN = 0
+            foreach ($lp in $liveProcs) {
+                if ($null -ne $lp.LoadPercentage) { $loadSum += [int]$lp.LoadPercentage; $loadN++ }
+            }
+            if ($loadN -gt 0) { $cpuLoad = [int][math]::Round($loadSum / $loadN) }
+        } catch {}
+    }
     $defender = $null
     try {
         $mp = Get-MpComputerStatus -ErrorAction Stop
         if ($null -ne $mp.RealTimeProtectionEnabled) { $defender = [bool]$mp.RealTimeProtectionEnabled }
     } catch {}
+    if ($defender -ne $true) {
+        try {
+            $avs = @(Get-CimInstance -Namespace 'root/SecurityCenter2' -ClassName AntiVirusProduct -OperationTimeoutSec 3 -ErrorAction Stop)
+            foreach ($av in $avs) {
+                $state = 0
+                try { $state = [int]$av.productState } catch { continue }
+                if (($state -band 0x1000) -eq 0) { continue }
+                $dn = ''
+                try { $dn = [string]$av.displayName } catch {}
+                if ($defender -eq $false -and $dn -match 'Windows Defender|Microsoft Defender') { continue }
+                $defender = $true; break
+            }
+        } catch {}
+    }
     $firewall = $null
     try {
         $fw = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop)
         if ($fw.Count -gt 0) {
-            $enabledCount = @($fw | Where-Object { $_.Enabled }).Count
-            $firewall = ($enabledCount -eq $fw.Count)
+            $activeNames = @()
+            try {
+                $connProfiles = @(Get-NetConnectionProfile -ErrorAction Stop)
+                foreach ($cp in $connProfiles) {
+                    $cat = ''
+                    try { $cat = [string]$cp.NetworkCategory } catch {}
+                    if ($cat -eq 'DomainAuthenticated') { $activeNames += 'Domain' }
+                    elseif ($cat -eq 'Private') { $activeNames += 'Private' }
+                    elseif ($cat -eq 'Public') { $activeNames += 'Public' }
+                }
+            } catch {}
+            $relevant = @($fw)
+            if ($activeNames.Count -gt 0) {
+                $matched = @($fw | Where-Object { $activeNames -contains [string]$_.Name })
+                if ($matched.Count -gt 0) { $relevant = $matched }
+            }
+            if ($relevant.Count -gt 0) {
+                $enabledCount = @($relevant | Where-Object { [int]$_.Enabled -eq 1 }).Count
+                $firewall = ($enabledCount -eq $relevant.Count)
+            }
         }
     } catch {}
     $pendingReboot = $false
     try {
-        $pendingReboot = (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') -or (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\WindowsUpdate\Auto Update\RebootRequired')
+        if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $pendingReboot = $true }
+        if (-not $pendingReboot -and (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootInProgress')) { $pendingReboot = $true }
+        if (-not $pendingReboot -and (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\WindowsUpdate\Auto Update\RebootRequired')) { $pendingReboot = $true }
+        if (-not $pendingReboot -and (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\WindowsUpdate\Auto Update\PostRebootReporting')) { $pendingReboot = $true }
+        if (-not $pendingReboot) {
+            $pfro = $null
+            try { $pfro = (Get-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction SilentlyContinue).PendingFileRenameOperations } catch {}
+            if ($null -ne $pfro) {
+                foreach ($x in @($pfro)) {
+                    if ($null -ne $x -and ([string]$x).Length -gt 0) { $pendingReboot = $true; break }
+                }
+            }
+        }
+        if (-not $pendingReboot) {
+            $uev = $null
+            try { $uev = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update' -Name UpdateExeVolatile -ErrorAction SilentlyContinue).UpdateExeVolatile } catch {}
+            if ($null -ne $uev) {
+                $uevNum = 0
+                if ([int]::TryParse([string]$uev, [ref]$uevNum) -and $uevNum -ne 0) { $pendingReboot = $true }
+            }
+        }
     } catch {}
     $winOld = $false
-    try { $winOld = Test-Path -LiteralPath 'C:\Windows.old' } catch {}
+    try { $winOld = Test-Path -LiteralPath ($sysDrive + '\Windows.old') } catch {}
 
     $diskFreePct = 0
     if ($disk.Total -gt 0) { $diskFreePct = [int][math]::Round($disk.Free / $disk.Total * 100) }
@@ -457,23 +727,27 @@ function Get-HealthData {
     if ($null -ne $cpuLoad) {
         if ($cpuLoad -le 50) { $cpuScore = 15 } elseif ($cpuLoad -le 80) { $cpuScore = 9 } else { $cpuScore = 3 }
     }
-    $defScore = 10
-    if ($defender -eq $true) { $defScore = 20 } elseif ($defender -eq $false) { $defScore = 0 }
-    $fwScore = 5
-    if ($firewall -eq $true) { $fwScore = 10 } elseif ($firewall -eq $false) { $fwScore = 0 }
     $stabScore = 10
     if ($pendingReboot) { $stabScore -= 5 }
     if ($winOld) { $stabScore -= 5 }
     if ($stabScore -lt 0) { $stabScore = 0 }
-    $score = [int]($diskScore + $ramScore + $cpuScore + $defScore + $fwScore + $stabScore)
+    $earned = 0.0; $possible = 0.0
+    if ($disk.Total -gt 0) { $earned += $diskScore; $possible += 25 }
+    if ($mem.Total -gt 0) { $earned += $ramScore; $possible += 20 }
+    if ($null -ne $cpuLoad) { $earned += $cpuScore; $possible += 15 }
+    if ($null -ne $defender) { if ($defender -eq $true) { $earned += 20 }; $possible += 20 }
+    if ($null -ne $firewall) { if ($firewall -eq $true) { $earned += 10 }; $possible += 10 }
+    $earned += $stabScore; $possible += 10
+    $score = 0
+    if ($possible -gt 0) { $score = [int][math]::Round($earned / $possible * 100.0) }
     if ($score -gt 100) { $score = 100 }
     if ($score -lt 0) { $score = 0 }
     $status = 'Есть проблемы'
     if ($score -ge 85) { $status = 'Отлично' } elseif ($score -ge 70) { $status = 'Хорошо' } elseif ($score -ge 50) { $status = 'Требует внимания' }
 
     $recs = @()
-    if ($diskFreePct -lt 15) { $recs += "Мало свободного места на диске C: (свободно $diskFreePct%) — очистите временные файлы." }
-    if ($mem.Pct -ge 85) { $recs += "Высокая загрузка памяти ($($mem.Pct)%) — закройте лишние приложения или освободите RAM." }
+    if ($disk.Total -gt 0 -and $diskFreePct -lt 15) { $recs += "Мало свободного места на диске ${sysLetter}: (свободно $diskFreePct%) — очистите временные файлы." }
+    if ($mem.Total -gt 0 -and $mem.Pct -ge 85) { $recs += "Высокая загрузка памяти ($($mem.Pct)%) — закройте лишние приложения или освободите RAM." }
     if ($null -ne $cpuLoad -and $cpuLoad -ge 80) { $recs += "Процессор загружен на $cpuLoad% — проверьте топ процессов." }
     if ($defender -eq $false) { $recs += 'Защита в реальном времени отключена — включите её в Безопасности Windows.' }
     if ($firewall -eq $false) { $recs += 'Брандмауэр Windows отключён — проверьте защиту сети.' }
@@ -486,10 +760,10 @@ function Get-HealthData {
     $net = Get-NetworkSummary
     return [pscustomobject]@{
         Score = $score; Status = $status; Recommendations = @($recs)
-        DiskTotal = $disk.Total; DiskFree = $disk.Free; DiskFreePct = $diskFreePct; DiskModel = $diskModel; DiskMedia = $diskMedia
+        DiskTotal = $disk.Total; DiskFree = $disk.Free; DiskFreePct = $diskFreePct; DiskModel = $static.DiskModel; DiskMedia = $static.DiskMedia
         RamTotal = $mem.Total; RamUsed = $mem.Used; RamPct = $mem.Pct
-        CpuName = $cpuName; CpuCores = $cpuCores; CpuThreads = $cpuThreads; CpuSpeedMhz = $cpuSpeed; CpuLoad = $cpuLoad
-        GpuNames = $gpuNames; OsName = $os.Name; OsBuild = $os.Build; LastUpdate = $lastUpdate
+        CpuName = $static.CpuName; CpuCores = $static.CpuCores; CpuThreads = $static.CpuThreads; CpuSpeedMhz = $static.CpuSpeedMhz; CpuLoad = $cpuLoad
+        GpuNames = $static.GpuNames; OsName = $static.OsName; OsBuild = $static.OsBuild; LastUpdate = $static.LastUpdate
         UptimeSeconds = $uptime.Seconds; UptimeText = $uptime.Text; UptimeDays = $uptime.Days
         Defender = $defender; Firewall = $firewall; PendingReboot = $pendingReboot; WindowsOld = $winOld
         Network = $net; TopProcesses = @($top)
@@ -497,25 +771,33 @@ function Get-HealthData {
 }
 
 function Get-ItemBytes($item) {
-    if ($item.PSIsContainer) {
-        try {
+    try {
+        if ($null -eq $item) { return [int64]0 }
+        $isContainer = $false
+        try { if ($item.PSIsContainer) { $isContainer = $true } } catch {}
+        if (-not $isContainer -and ($item -is [System.IO.DirectoryInfo])) { $isContainer = $true }
+        if ($isContainer) {
             if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return [int64]0 }
             return [int64]([MultiCleanNative]::ScanDirectory($item.FullName).Bytes)
-        } catch { return [int64]0 }
-    }
-    return [int64]$item.Length
+        }
+        return [int64]$item.Length
+    } catch { return [int64]0 }
 }
 
 
 # ===== part2.ps1 =====
 
 $script:HistoryPath = Join-Path $env:LOCALAPPDATA 'MultiClean\history.jsonl'
+$script:HistoryMaxEntries = 200
+$script:LastOwnershipError = ''
+$script:UserTempPath = if ($env:TEMP) { $env:TEMP } else { Join-Path $env:LOCALAPPDATA 'Temp' }
 
 $script:CleanupDefs = @(
-    @{ Key = 'TempUser'; Title = 'Временные файлы пользователя'; Hint = 'Temp старше 12 часов'; Admin = $false; Default = $true; Danger = $false; Kind = 'old'; Hours = 12; Paths = @((Join-Path $env:LOCALAPPDATA 'Temp')) },
+    @{ Key = 'TempUser'; Title = 'Временные файлы пользователя'; Hint = 'Temp старше 12 часов'; Admin = $false; Default = $true; Danger = $false; Kind = 'old'; Hours = 12; Paths = @($script:UserTempPath) },
     @{ Key = 'ShaderCache'; Title = 'Кэш шейдеров DirectX / NVIDIA'; Hint = 'пересоздаётся автоматически'; Admin = $false; Default = $true; Danger = $false; Kind = 'all'; Paths = @((Join-Path $env:LOCALAPPDATA 'D3DSCache'), (Join-Path $env:LOCALAPPDATA 'NVIDIA\DXCache'), (Join-Path $env:LOCALAPPDATA 'NVIDIA\GLCache')) },
-    @{ Key = 'BrowserCaches'; Title = 'Кэш браузеров'; Hint = 'Chrome, Edge, Яндекс Браузер (закройте браузеры)'; Admin = $false; Default = $false; Danger = $false; Kind = 'browsercache'; Paths = @() },
-    @{ Key = 'WerReports'; Title = 'Отчёты об ошибках и дампы'; Hint = 'CrashDumps и WER'; Admin = $false; Default = $false; Danger = $false; Kind = 'all'; Paths = @((Join-Path $env:LOCALAPPDATA 'CrashDumps'), (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\WER\ReportQueue'), (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\WER\ReportArchive'), 'C:\ProgramData\Microsoft\Windows\WER\ReportQueue', 'C:\ProgramData\Microsoft\Windows\WER\ReportArchive') },
+    @{ Key = 'BrowserCaches'; Title = 'Кэш браузеров'; Hint = 'Chrome, Edge, Яндекс Браузер, Brave, Firefox (закройте браузеры)'; Admin = $false; Default = $false; Danger = $false; Kind = 'browsercache'; Paths = @() },
+    @{ Key = 'WerReports'; Title = 'Отчёты об ошибках и дампы пользователя'; Hint = 'CrashDumps и WER пользователя'; Admin = $false; Default = $false; Danger = $false; Kind = 'all'; Paths = @((Join-Path $env:LOCALAPPDATA 'CrashDumps'), (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\WER\ReportQueue'), (Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\WER\ReportArchive')) },
+    @{ Key = 'WerReportsSystem'; Title = 'Системные отчёты об ошибках Windows'; Hint = 'WER в ProgramData, нужны права администратора'; Admin = $true; Default = $false; Danger = $false; Kind = 'all'; Paths = @('C:\ProgramData\Microsoft\Windows\WER\ReportQueue', 'C:\ProgramData\Microsoft\Windows\WER\ReportArchive') },
     @{ Key = 'ThumbCache'; Title = 'Кэш эскизов Проводника'; Hint = 'старше 7 дней; занятые файлы пропускаются'; Admin = $false; Default = $false; Danger = $false; Kind = 'cachefiles'; Days = 7; Paths = @((Join-Path $env:LOCALAPPDATA 'Microsoft\Windows\Explorer')) },
     @{ Key = 'RecycleBin'; Title = 'Корзина'; Hint = 'БЕЗВОЗВРАТНО удаляет всё содержимое корзины'; Admin = $false; Default = $false; Danger = $true; Kind = 'recycle'; Paths = @() },
     @{ Key = 'TempWindows'; Title = 'Temp Windows'; Hint = 'старше 7 дней, нужны права администратора'; Admin = $true; Default = $false; Danger = $false; Kind = 'old'; Hours = 168; Paths = @('C:\Windows\Temp') },
@@ -525,190 +807,999 @@ $script:CleanupDefs = @(
     @{ Key = 'Minidump'; Title = 'Мини-дампы ошибок'; Hint = 'C:\Windows\Minidump, нужны права администратора'; Admin = $true; Default = $false; Danger = $false; Kind = 'all'; Paths = @('C:\Windows\Minidump') }
 )
 
+function Convert-ToUtcTime {
+    param([datetime]$Value)
+    if ($Value.Kind -eq [System.DateTimeKind]::Utc) { return $Value }
+    return $Value.ToUniversalTime()
+}
+
+function Test-PathIsReparse {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    try {
+        $attr = [System.IO.File]::GetAttributes($Path)
+        return (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    } catch { return $false }
+}
+
+function Test-AccessDeniedException {
+    param($Exception)
+    if ($null -eq $Exception) { return $false }
+    $probe = $Exception
+    for ($i = 0; $i -lt 8 -and $null -ne $probe; $i++) {
+        if ($probe -is [System.UnauthorizedAccessException]) { return $true }
+        try {
+            $hr = [int]$probe.HResult
+            if ($hr -eq -2147024891 -or $hr -eq 5) { return $true }
+        } catch {}
+        $probe = $probe.InnerException
+    }
+    return $false
+}
+
+function Test-AccessDeniedMessage {
+    param([string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $false }
+    return ($Text -match '(?i)(отказано в доступе|доступ запрещ[её]н|не разрешена|санкционированн|access to the path is denied|access is denied|access denied|\bdenied\b|unauthorized|privilege|привилег|запрещ)')
+}
+
+function Test-AccessDeniedError {
+    param($Exception, [string]$Text = '')
+    if (Test-AccessDeniedException $Exception) { return $true }
+    $allMsg = [string]$Text
+    $probe = $Exception
+    for ($i = 0; $i -lt 8 -and $null -ne $probe; $i++) {
+        try { $allMsg += ' ' + [string]$probe.Message } catch {}
+        $probe = $probe.InnerException
+    }
+    return (Test-AccessDeniedMessage $allMsg)
+}
+
+function Find-TreeReparse {
+    param([string]$Path)
+    $result = [pscustomobject]@{
+        Complete = $true
+        HasReparse = $false
+        ReparsePath = ''
+        AccessDenied = $false
+        InaccessiblePath = ''
+        Bytes = [int64]0
+        FileCount = 0
+        Exists = $false
+    }
+    if ([string]::IsNullOrWhiteSpace($Path)) { $result.Complete = $false; return $result }
+    $root = $null
+    try { $root = New-Object System.IO.DirectoryInfo -ArgumentList $Path } catch { $result.Complete = $false; return $result }
+    try {
+        if (-not $root.Exists) { return $result }
+        $result.Exists = $true
+        if (($root.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            $result.HasReparse = $true
+            $result.ReparsePath = $root.FullName
+            return $result
+        }
+    } catch {
+        $result.Complete = $false
+        if (Test-AccessDeniedException $_.Exception) { $result.AccessDenied = $true }
+        try { $result.InaccessiblePath = $root.FullName } catch {}
+        return $result
+    }
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($root)
+    $files = 0
+    $bytes = [int64]0
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        $entries = $null
+        try { $entries = $dir.GetFileSystemInfos() } catch {
+            $result.Complete = $false
+            if (Test-AccessDeniedException $_.Exception) { $result.AccessDenied = $true }
+            if (-not $result.InaccessiblePath) { try { $result.InaccessiblePath = $dir.FullName } catch {} }
+            continue
+        }
+        foreach ($e in $entries) {
+            try {
+                $at = $e.Attributes
+                if (($at -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                    $result.HasReparse = $true
+                    $result.ReparsePath = $e.FullName
+                    $result.Bytes = $bytes
+                    $result.FileCount = $files
+                    return $result
+                }
+                if (($at -band [System.IO.FileAttributes]::Directory) -ne 0) {
+                    $stack.Push($e)
+                } else {
+                    $files++
+                    try { $bytes += [int64]$e.Length } catch {}
+                }
+            } catch {
+                $result.Complete = $false
+                if (Test-AccessDeniedException $_.Exception) { $result.AccessDenied = $true }
+                if (-not $result.InaccessiblePath) { try { $result.InaccessiblePath = $e.FullName } catch {} }
+            }
+        }
+    }
+    $result.Bytes = $bytes
+    $result.FileCount = $files
+    return $result
+}
+
+function Test-DirectoryListable {
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $true }
+        $en = [System.IO.Directory]::EnumerateFileSystemEntries($Path).GetEnumerator()
+        try { [void]$en.MoveNext() } finally { try { $en.Dispose() } catch {} }
+        return $true
+    } catch { return $false }
+}
+
+function Get-OldTreeData {
+    param([string]$Path, [datetime]$CutoffUtc)
+    $cut = Convert-ToUtcTime $CutoffUtc
+    $fileList = New-Object 'System.Collections.Generic.List[object]'
+    $dirList = New-Object 'System.Collections.Generic.List[object]'
+    $bytes = [int64]0
+    $count = 0
+    $accessDenied = $false
+    $inaccessible = ''
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return [pscustomobject]@{ Files = $fileList; Dirs = $dirList; Bytes = [int64]0; Count = 0; AccessDenied = $false; InaccessiblePath = '' }
+    }
+    $root = $null
+    try { $root = New-Object System.IO.DirectoryInfo -ArgumentList $Path } catch {
+        return [pscustomobject]@{ Files = $fileList; Dirs = $dirList; Bytes = [int64]0; Count = 0; AccessDenied = $true; InaccessiblePath = $Path }
+    }
+    try {
+        if (-not $root.Exists) {
+            return [pscustomobject]@{ Files = $fileList; Dirs = $dirList; Bytes = [int64]0; Count = 0; AccessDenied = $false; InaccessiblePath = '' }
+        }
+        if (($root.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            return [pscustomobject]@{ Files = $fileList; Dirs = $dirList; Bytes = [int64]0; Count = 0; AccessDenied = $false; InaccessiblePath = '' }
+        }
+    } catch {
+        return [pscustomobject]@{ Files = $fileList; Dirs = $dirList; Bytes = [int64]0; Count = 0; AccessDenied = $true; InaccessiblePath = $Path }
+    }
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($root)
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        $fs = $null
+        try { $fs = $dir.GetFiles() } catch {
+            $accessDenied = $true
+            if (-not $inaccessible) { try { $inaccessible = $dir.FullName } catch {} }
+        }
+        if ($fs) {
+            foreach ($f in $fs) {
+                try {
+                    if (($f.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    if ($f.LastWriteTimeUtc -lt $cut) {
+                        $fileList.Add($f)
+                        $bytes += [int64]$f.Length
+                        $count++
+                    }
+                } catch {}
+            }
+        }
+        $subs = $null
+        try { $subs = $dir.GetDirectories() } catch {
+            $accessDenied = $true
+            if (-not $inaccessible) { try { $inaccessible = $dir.FullName } catch {} }
+        }
+        if ($subs) {
+            foreach ($d in $subs) {
+                try {
+                    if (($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+                    $dirList.Add($d)
+                    $stack.Push($d)
+                } catch {}
+            }
+        }
+    }
+    return [pscustomobject]@{ Files = $fileList; Dirs = $dirList; Bytes = [int64]$bytes; Count = $count; AccessDenied = $accessDenied; InaccessiblePath = $inaccessible }
+}
+
 function Get-RecycleInfo {
-    $cnt = 0; $bytes = [int64]0
+    $cnt = 0
+    $bytes = [int64]0
+    $err = ''
     try {
         $sh = New-Object -ComObject Shell.Application
-        $items = $sh.Namespace(10).Items()
+        $ns = $sh.Namespace(10)
+        if ($null -eq $ns) { throw 'Оболочка Windows не вернула содержимое корзины.' }
+        $items = $ns.Items()
+        if ($null -eq $items) { throw 'Не удалось получить список элементов корзины.' }
         $cnt = [int]$items.Count
         foreach ($it in $items) { try { $bytes += [int64]$it.Size } catch {} }
-    } catch {}
-    return [pscustomobject]@{ Count = $cnt; Bytes = $bytes }
+    } catch {
+        $err = [string]$_.Exception.Message
+        if (-not $err) { $err = 'Не удалось получить сведения о корзине.' }
+        $cnt = 0
+        $bytes = [int64]0
+    }
+    return [pscustomobject]@{ Count = $cnt; Bytes = $bytes; Error = $err }
 }
 
 function Remove-ItemCounted($Item) {
-    try {
-        $attr = [int]$Item.Attributes
-        if (($attr -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) {
-            return [pscustomobject]@{ Ok = $false; Bytes = [int64]0 }
+    $result = [pscustomobject]@{
+        Ok = $false
+        Bytes = [int64]0
+        Message = ''
+        AccessDenied = $false
+        Count = 0
+        TotalCount = 0
+    }
+    if ($null -eq $Item -or -not $Item.FullName) {
+        $result.Message = 'Некорректный элемент.'
+        return $result
+    }
+    $path = [string]$Item.FullName
+    $isContainer = $false
+    try { $isContainer = [bool]$Item.PSIsContainer } catch {}
+    $attr = $null
+    try { $attr = [int]$Item.Attributes } catch {}
+    if ($null -eq $attr) {
+        try { $attr = [int][System.IO.File]::GetAttributes($path) } catch {}
+    }
+    if ($null -eq $attr) {
+        $result.Message = 'Не удалось прочитать атрибуты элемента (нет доступа).'
+        $result.AccessDenied = $true
+        return $result
+    }
+    if (($attr -band [int][System.IO.FileAttributes]::Directory) -ne 0) { $isContainer = $true }
+    if (($attr -band [int][System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        $result.Message = 'Пропущено: символическая ссылка или точка подключения.'
+        return $result
+    }
+    $initialSize = [int64]0
+    $initialCount = 0
+    if ($isContainer) {
+        $tree = Find-TreeReparse -Path $path
+        if ($tree.HasReparse) {
+            $result.Message = 'Пропущено: внутри папки есть символическая ссылка или точка подключения (' + $tree.ReparsePath + ').'
+            return $result
         }
-    } catch {}
-    $size = [int64]0
-    try { $size = Get-ItemBytes $Item } catch {}
+        if (-not $tree.Complete) {
+            $result.Message = 'Не удалось проверить папку на наличие символических ссылок (нет доступа).'
+            $result.AccessDenied = [bool]$tree.AccessDenied
+            if (-not $tree.AccessDenied) { $result.Message = 'Не удалось проверить папку на наличие символических ссылок.' }
+            return $result
+        }
+        $initialSize = [int64]$tree.Bytes
+        $initialCount = [int]$tree.FileCount
+        $result.TotalCount = $initialCount
+    } else {
+        $initialCount = 1
+        $result.TotalCount = 1
+        try {
+            $fi = New-Object System.IO.FileInfo -ArgumentList $path
+            if ($fi.Exists) { $initialSize = [int64]$fi.Length }
+        } catch {}
+        if (($attr -band [int][System.IO.FileAttributes]::ReadOnly) -ne 0) {
+            try {
+                $newAttr = [System.IO.FileAttributes]($attr -band (-bnot [int][System.IO.FileAttributes]::ReadOnly))
+                [System.IO.File]::SetAttributes($path, $newAttr)
+            } catch {}
+        }
+    }
     try {
-        Remove-Item -LiteralPath $Item.FullName -Recurse -Force -ErrorAction Stop
-        return [pscustomobject]@{ Ok = $true; Bytes = $size }
-    } catch { return [pscustomobject]@{ Ok = $false; Bytes = [int64]0 } }
+        Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
+        $result.Ok = $true
+        $result.Bytes = $initialSize
+        $result.Count = $initialCount
+        return $result
+    } catch {
+        $ex = $_.Exception
+        $msg = [string]$ex.Message
+        $denied = Test-AccessDeniedError -Exception $ex -Text $msg
+        if (-not (Test-Path -LiteralPath $path)) {
+            $result.Ok = $true
+            $result.Bytes = $initialSize
+            $result.Count = $initialCount
+            return $result
+        }
+        $remaining = [int64]-1
+        if ($isContainer) {
+            $afterTree = Find-TreeReparse -Path $path
+            if ($afterTree.Complete -and -not $afterTree.HasReparse) { $remaining = [int64]$afterTree.Bytes }
+        } else {
+            try {
+                $fi2 = New-Object System.IO.FileInfo -ArgumentList $path
+                if ($fi2.Exists) { $remaining = [int64]$fi2.Length }
+            } catch {}
+        }
+        $freed = [int64]0
+        if ($remaining -ge 0) {
+            $freed = $initialSize - $remaining
+            if ($freed -lt 0) { $freed = 0 }
+        }
+        $result.Ok = $false
+        $result.Bytes = $freed
+        $result.Message = $msg
+        $result.AccessDenied = $denied
+        return $result
+    }
+}
+
+function Get-FriendlyCleanError {
+    param([string]$RawError)
+    if (-not $RawError) { return '' }
+    if (Test-AccessDeniedMessage $RawError) {
+        return 'Файлы защищены системой или правами доступа. Перезагрузите компьютер и повторите очистку.'
+    }
+    if ($RawError -match '(?i)(символическая ссылка|точка подключения|reparse|Пропущено:)') {
+        return 'Некоторые элементы пропущены: внутри папок найдены символические ссылки или точки подключения — для безопасности они не удаляются.'
+    }
+    if ($RawError -match '(?i)(используется|used by another process|being used|is being used|cannot access the file|process cannot access|занят|locked|блокирован)') {
+        return 'Файлы используются другой программой (например, браузером или антивирусом). Закройте её и повторите очистку.'
+    }
+    return 'Не удалось удалить часть файлов. Перезагрузите компьютер и повторите очистку.'
+}
+
+function Invoke-TakeOwnershipTool {
+    param([string]$Path, [bool]$Recurse, [string]$TakeownPath, [string]$IcaclsPath, [bool]$HasTakeown, [bool]$HasIcacls)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $anyOk = $false
+    $lastCode = $null
+    try {
+        if ($HasTakeown) {
+            try {
+                $args1 = @('/F', $Path, '/A')
+                if ($Recurse) { $args1 += @('/R', '/D', 'Y') }
+                $out1 = & $TakeownPath @args1 2>&1
+                $code1 = $LASTEXITCODE
+                $lastCode = $code1
+                if ($code1 -eq 0) { $anyOk = $true }
+            } catch { $lastCode = -1 }
+        }
+        if ($HasIcacls) {
+            try {
+                $args2 = @($Path, '/grant', '*S-1-5-32-544:F')
+                if ($Recurse) { $args2 += '/T' }
+                $args2 += @('/C', '/Q')
+                $out2 = & $IcaclsPath @args2 2>&1
+                $code2 = $LASTEXITCODE
+                $lastCode = $code2
+                if ($code2 -eq 0) { $anyOk = $true }
+            } catch { $lastCode = -1 }
+        }
+        if (-not $anyOk -and $null -ne $lastCode) {
+            $script:LastOwnershipError = 'takeown/icacls завершились с кодом ' + $lastCode + '.'
+        }
+        return $anyOk
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+function Invoke-TakeOwnership {
+    param([string]$Path)
+    $script:LastOwnershipError = ''
+    if (-not $script:IsAdmin) { $script:LastOwnershipError = 'Нужны права администратора.'; return $false }
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if (Test-PathIsReparse $Path) {
+        $script:LastOwnershipError = 'Пропущено: путь является символической ссылкой или точкой подключения.'
+        return $false
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $takeown = Join-Path $env:WINDIR 'System32\takeown.exe'
+        $icacls = Join-Path $env:WINDIR 'System32\icacls.exe'
+        $hasTakeown = Test-Path -LiteralPath $takeown
+        $hasIcacls = Test-Path -LiteralPath $icacls
+        if (-not $hasTakeown -and -not $hasIcacls) {
+            $script:LastOwnershipError = 'Утилиты takeown/icacls не найдены.'
+            return $false
+        }
+        $isDir = $false
+        try { $isDir = [System.IO.Directory]::Exists($Path) } catch {}
+        if ($isDir) {
+            $tree = Find-TreeReparse -Path $Path
+            $guard = 0
+            while ((-not $tree.Complete) -and $tree.AccessDenied -and (-not $tree.HasReparse) -and $tree.InaccessiblePath -and $guard -lt 5) {
+                $guard++
+                $sub = [string]$tree.InaccessiblePath
+                if ([string]::IsNullOrWhiteSpace($sub)) { break }
+                if (Test-PathIsReparse $sub) {
+                    $script:LastOwnershipError = 'Пропущено: внутри папки есть символическая ссылка или точка подключения.'
+                    return $false
+                }
+                $null = Invoke-TakeOwnershipTool -Path $sub -Recurse:$false -TakeownPath $takeown -IcaclsPath $icacls -HasTakeown $hasTakeown -HasIcacls $hasIcacls
+                $next = Find-TreeReparse -Path $Path
+                if ($next.InaccessiblePath -eq $tree.InaccessiblePath -and $next.Complete -eq $tree.Complete) {
+                    $tree = $next
+                    break
+                }
+                $tree = $next
+            }
+            if ($tree.HasReparse) {
+                $script:LastOwnershipError = 'Пропущено: внутри папки обнаружена символическая ссылка или точка подключения (' + $tree.ReparsePath + ').'
+                return $false
+            }
+            if (-not $tree.Complete) {
+                $script:LastOwnershipError = 'Не удалось полностью проверить папку на символические ссылки — смена владельца отменена.'
+                return $false
+            }
+        }
+        $ok = Invoke-TakeOwnershipTool -Path $Path -Recurse:$isDir -TakeownPath $takeown -IcaclsPath $icacls -HasTakeown $hasTakeown -HasIcacls $hasIcacls
+        if (-not $ok) {
+            if (-not $script:LastOwnershipError) { $script:LastOwnershipError = 'Не удалось изменить владельца или права доступа.' }
+            return $false
+        }
+        return $true
+    } catch {
+        $script:LastOwnershipError = [string]$_.Exception.Message
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
+function Remove-ProtectedItem {
+    param($Item)
+    $first = Remove-ItemCounted $Item
+    if ($first.Ok) { return $first }
+    if (-not $first.AccessDenied) { return $first }
+    if (-not $script:IsAdmin) {
+        $first.Message = ($first.Message + ' (нужны права администратора)').Trim()
+        return $first
+    }
+    try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+    $script:LastOwnershipError = ''
+    $owned = Invoke-TakeOwnership -Path ([string]$Item.FullName)
+    if (-not $owned) {
+        if ($script:LastOwnershipError) { $first.Message = ($first.Message + ' ' + $script:LastOwnershipError).Trim() }
+        else { $first.Message = ($first.Message + ' Не удалось изменить владельца или права доступа.').Trim() }
+        return $first
+    }
+    $second = Remove-ItemCounted $Item
+    $totalBytes = [int64]$first.Bytes + [int64]$second.Bytes
+    $totalCount = 0
+    if ($first.TotalCount -gt 0) { $totalCount = [int]$first.TotalCount }
+    elseif ($second.TotalCount -gt 0) { $totalCount = [int]$second.TotalCount }
+    if ($second.Ok) {
+        return [pscustomobject]@{ Ok = $true; Bytes = $totalBytes; Message = ''; AccessDenied = $false; Count = $totalCount; TotalCount = $totalCount }
+    }
+    $path = [string]$Item.FullName
+    $isContainer = $false
+    try { $isContainer = [System.IO.Directory]::Exists($path) } catch {}
+    if (-not $isContainer) {
+        try { if (($Item.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0) { $isContainer = $true } } catch {}
+    }
+    if ($isContainer -and (Test-Path -LiteralPath $path)) {
+        $treeNow = Find-TreeReparse -Path $path
+        if ($treeNow.HasReparse) {
+            $second.Message = 'После смены владельца внутри папки обнаружена символическая ссылка или точка подключения — рекурсивное удаление отменено.'
+            $second.AccessDenied = $false
+        } elseif ($treeNow.Complete) {
+            $remBefore = [int64]$treeNow.Bytes
+            $deletedByDotNet = $false
+            try {
+                [System.IO.Directory]::Delete($path, $true)
+                $deletedByDotNet = -not (Test-Path -LiteralPath $path)
+            } catch {
+                $deletedByDotNet = -not (Test-Path -LiteralPath $path)
+                if (-not $deletedByDotNet) {
+                    $afterTree = Find-TreeReparse -Path $path
+                    if ($afterTree.Complete -and -not $afterTree.HasReparse) {
+                        $delta = $remBefore - [int64]$afterTree.Bytes
+                        if ($delta -gt 0) { $second.Bytes = [int64]$second.Bytes + $delta }
+                    }
+                }
+            }
+            if ($deletedByDotNet) {
+                $finalBytes = $totalBytes + $remBefore
+                return [pscustomobject]@{ Ok = $true; Bytes = $finalBytes; Message = ''; AccessDenied = $false; Count = $totalCount; TotalCount = $totalCount }
+            }
+        }
+    }
+    $finalBytes2 = [int64]$first.Bytes + [int64]$second.Bytes
+    return [pscustomobject]@{
+        Ok = $false
+        Bytes = $finalBytes2
+        Message = ('Не удалось удалить после смены владельца: ' + $second.Message).Trim()
+        AccessDenied = [bool]$second.AccessDenied
+        Count = 0
+        TotalCount = $totalCount
+    }
 }
 
 function Get-CategoryTargets {
     param($Def)
-    $targets = @()
+    $targets = New-Object 'System.Collections.Generic.List[object]'
     $kind = [string]$Def.Kind
     if ($kind -eq 'browsercache') {
-        $bases = @('Google\Chrome\User Data', 'Microsoft\Edge\User Data', 'Yandex\YandexBrowser\User Data')
-        foreach ($rel in $bases) {
-            $root = Join-Path $env:LOCALAPPDATA $rel
-            if (-not (Test-Path -LiteralPath $root)) { continue }
+        $roots = @(
+            (Join-Path $env:LOCALAPPDATA 'Google\Chrome\User Data'),
+            (Join-Path $env:LOCALAPPDATA 'Microsoft\Edge\User Data'),
+            (Join-Path $env:LOCALAPPDATA 'Yandex\YandexBrowser\User Data'),
+            (Join-Path $env:LOCALAPPDATA 'BraveSoftware\Brave-Browser\User Data')
+        )
+        $cacheSubs = @('Cache', 'Code Cache', 'GPUCache', 'GrShaderCache', 'GrShaderCache\GPUCache', 'DawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache', 'Service Worker\CacheStorage', 'Service Worker\ScriptCache')
+        foreach ($root in $roots) {
+            if (-not $root) { continue }
+            try { if (-not (Test-Path -LiteralPath $root)) { continue } } catch { continue }
+            if (Test-PathIsReparse $root) { continue }
             $profiles = @()
-            try { $profiles = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' }) } catch { $profiles = @() }
+            try {
+                $profiles = @(Get-ChildItem -LiteralPath $root -Directory -Force -ErrorAction SilentlyContinue | Where-Object {
+                    (-not (Test-PathIsReparse -Path ([string]$_.FullName))) -and ($_.Name -eq 'Default' -or $_.Name -like 'Profile *')
+                })
+            } catch { $profiles = @() }
             foreach ($pr in $profiles) {
-                foreach ($sub in @('Cache', 'Code Cache', 'GPUCache')) {
+                if (Test-PathIsReparse ([string]$pr.FullName)) { continue }
+                foreach ($sub in $cacheSubs) {
                     $p = Join-Path $pr.FullName $sub
-                    if (Test-Path -LiteralPath $p) { $targets += [pscustomobject]@{ Mode = 'all'; Path = $p; Cutoff = $null } }
+                    if (Test-PathIsReparse $p) { continue }
+                    try {
+                        if (Test-Path -LiteralPath $p -PathType Container) {
+                            $targets.Add([pscustomobject]@{ Mode = 'all'; Path = [string]$p; Cutoff = $null })
+                        }
+                    } catch {}
                 }
             }
         }
-        return $targets
+        try {
+            $ffRoot = Join-Path $env:LOCALAPPDATA 'Mozilla\Firefox\Profiles'
+            if ((Test-Path -LiteralPath $ffRoot) -and -not (Test-PathIsReparse $ffRoot)) {
+                foreach ($pr in @(Get-ChildItem -LiteralPath $ffRoot -Directory -Force -ErrorAction SilentlyContinue)) {
+                    if (Test-PathIsReparse ([string]$pr.FullName)) { continue }
+                    $p = Join-Path $pr.FullName 'cache2'
+                    if (Test-PathIsReparse $p) { continue }
+                    try {
+                        if (Test-Path -LiteralPath $p -PathType Container) {
+                            $targets.Add([pscustomobject]@{ Mode = 'all'; Path = [string]$p; Cutoff = $null })
+                        }
+                    } catch {}
+                }
+            }
+        } catch {}
+        return $targets.ToArray()
     }
     if ($kind -eq 'old') {
         $cut = (Get-Date).AddHours(-[double]$Def.Hours).ToUniversalTime()
-        foreach ($p in @($Def.Paths)) { if ($p) { $targets += [pscustomobject]@{ Mode = 'old'; Path = [string]$p; Cutoff = $cut } } }
-        return $targets
+        foreach ($p in @($Def.Paths)) {
+            if (-not $p) { continue }
+            $sp = [string]$p
+            if (Test-PathIsReparse $sp) { continue }
+            $targets.Add([pscustomobject]@{ Mode = 'old'; Path = $sp; Cutoff = $cut })
+        }
+        return $targets.ToArray()
     }
     if ($kind -eq 'cachefiles') {
         $cut = (Get-Date).AddDays(-[double]$Def.Days).ToUniversalTime()
-        foreach ($p in @($Def.Paths)) { if ($p) { $targets += [pscustomobject]@{ Mode = 'cachefiles'; Path = [string]$p; Cutoff = $cut } } }
-        return $targets
+        foreach ($p in @($Def.Paths)) {
+            if (-not $p) { continue }
+            $sp = [string]$p
+            if (Test-PathIsReparse $sp) { continue }
+            $targets.Add([pscustomobject]@{ Mode = 'cachefiles'; Path = $sp; Cutoff = $cut })
+        }
+        return $targets.ToArray()
     }
     if ($kind -eq 'all') {
-        foreach ($p in @($Def.Paths)) { if ($p) { $targets += [pscustomobject]@{ Mode = 'all'; Path = [string]$p; Cutoff = $null } } }
-        return $targets
+        foreach ($p in @($Def.Paths)) {
+            if (-not $p) { continue }
+            $sp = [string]$p
+            if (Test-PathIsReparse $sp) { continue }
+            $targets.Add([pscustomobject]@{ Mode = 'all'; Path = $sp; Cutoff = $null })
+        }
+        return $targets.ToArray()
     }
     return @()
 }
 
 function Measure-Category {
     param($Def)
+    $accessDenied = $false
+    $unknown = $false
+    $errText = ''
     if ($Def.Kind -eq 'recycle') {
         $ri = Get-RecycleInfo
-        return [pscustomobject]@{ Bytes = [int64]$ri.Bytes; Count = [int]$ri.Count }
+        if ($ri.Error) {
+            $unknown = $true
+            $errText = [string]$ri.Error
+        }
+        return [pscustomobject]@{ Bytes = [int64]$ri.Bytes; Count = [int]$ri.Count; AccessDenied = $false; Unknown = $unknown; Error = $errText }
     }
-    $bytes = [int64]0; $count = 0
+    $bytes = [int64]0
+    $count = 0
     foreach ($t in (Get-CategoryTargets $Def)) {
+        if (-not $t -or -not $t.Path) { continue }
+        if (Test-PathIsReparse ([string]$t.Path)) { $unknown = $true; continue }
         try {
             if ($t.Mode -eq 'old') {
-                $st = [MultiCleanNative]::ScanTemp($t.Path, $t.Cutoff)
-                $bytes += [int64]$st.Bytes; $count += [int]$st.Count
+                $cut = Convert-ToUtcTime ([datetime]$t.Cutoff)
+                $usedNative = $false
+                try {
+                    $st = [MultiCleanNative]::ScanOldFiles([string]$t.Path, $cut)
+                    if ($null -ne $st) {
+                        $bytes += [int64]$st.Bytes
+                        $count += [int]$st.Count
+                        $usedNative = $true
+                    }
+                } catch { $usedNative = $false }
+                if (-not $usedNative) {
+                    $tree = Get-OldTreeData -Path ([string]$t.Path) -CutoffUtc $cut
+                    $bytes += [int64]$tree.Bytes
+                    $count += [int]$tree.Count
+                    if ($tree.AccessDenied) { $accessDenied = $true; $unknown = $true }
+                }
+                if (-not (Test-DirectoryListable ([string]$t.Path))) { $accessDenied = $true; $unknown = $true }
             } elseif ($t.Mode -eq 'all') {
-                $st = [MultiCleanNative]::ScanDirectory($t.Path)
-                $bytes += [int64]$st.Bytes; $count += [int]$st.Count
+                try {
+                    $st = [MultiCleanNative]::ScanDirectory([string]$t.Path)
+                    if ($null -ne $st) {
+                        $bytes += [int64]$st.Bytes
+                        $count += [int]$st.Count
+                    }
+                } catch {
+                    if (Test-AccessDeniedException $_.Exception) { $accessDenied = $true }
+                    $unknown = $true
+                }
+                if (-not (Test-DirectoryListable ([string]$t.Path))) { $accessDenied = $true; $unknown = $true }
             } elseif ($t.Mode -eq 'cachefiles') {
-                if (Test-Path -LiteralPath $t.Path) {
-                    $files = @(Get-ChildItem -LiteralPath $t.Path -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(thumbcache|iconcache)_.*\.db$' -and $_.LastWriteTimeUtc -lt $t.Cutoff })
-                    foreach ($f in $files) { $bytes += [int64]$f.Length; $count++ }
+                try {
+                    if (Test-Path -LiteralPath $t.Path) {
+                        $files = @(Get-ChildItem -LiteralPath $t.Path -File -Force -ErrorAction Stop | Where-Object {
+                            ($_.Name -match '^(thumbcache|iconcache)_.*\.db$') -and ($_.LastWriteTimeUtc -lt $t.Cutoff) -and (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)
+                        })
+                        foreach ($f in $files) { $bytes += [int64]$f.Length; $count++ }
+                    }
+                } catch {
+                    if (Test-AccessDeniedException $_.Exception) { $accessDenied = $true }
+                    $unknown = $true
                 }
             }
-        } catch {}
+        } catch {
+            if (Test-AccessDeniedException $_.Exception) { $accessDenied = $true }
+            $unknown = $true
+        }
     }
-    return [pscustomobject]@{ Bytes = $bytes; Count = $count }
+    return [pscustomobject]@{ Bytes = $bytes; Count = $count; AccessDenied = $accessDenied; Unknown = $unknown }
 }
 
 function Clear-Target {
     param($Target)
-    $freed = [int64]0; $ok = 0; $fail = 0
-    if (-not (Test-Path -LiteralPath $Target.Path)) { return @{ Ok = 0; Fail = 0; Bytes = [int64]0 } }
-    $items = @()
+    $freed = [int64]0
+    $ok = 0
+    $fail = 0
+    $errors = @()
+    $accessDenied = $false
+    if ($null -eq $Target -or -not $Target.Path) {
+        return @{ Ok = 0; Fail = 0; Bytes = [int64]0; Errors = @(); AccessDenied = $false }
+    }
+    $path = [string]$Target.Path
+    if (-not (Test-Path -LiteralPath $path)) {
+        return @{ Ok = 0; Fail = 0; Bytes = [int64]0; Errors = @(); AccessDenied = $false }
+    }
+    if (Test-PathIsReparse $path) {
+        return @{ Ok = 0; Fail = 0; Bytes = [int64]0; Errors = @(); AccessDenied = $false; Skipped = 1 }
+    }
     if ($Target.Mode -eq 'old') {
-        try { $items = @(Get-ChildItem -LiteralPath $Target.Path -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTimeUtc -lt $Target.Cutoff }) } catch { $items = @() }
-    } elseif ($Target.Mode -eq 'all') {
-        try { $items = @(Get-ChildItem -LiteralPath $Target.Path -Force -ErrorAction SilentlyContinue) } catch { $items = @() }
+        $cut = Convert-ToUtcTime ([datetime]$Target.Cutoff)
+        $tree = Get-OldTreeData -Path $path -CutoffUtc $cut
+        if ($tree.AccessDenied) {
+            $accessDenied = $true
+            $fail++
+            if ($errors.Count -lt 3) {
+                $where = $path
+                if ($tree.InaccessiblePath) { $where = $path + ' (' + $tree.InaccessiblePath + ')' }
+                $errors += ('Нет доступа к части папки: ' + $where)
+            }
+        }
+        foreach ($f in $tree.Files) {
+            $r = Remove-ProtectedItem $f
+            $freed += [int64]$r.Bytes
+            if ($r.Ok) {
+                $c = [int]$r.Count
+                if ($c -le 0) { $c = 1 }
+                $ok += $c
+            } else {
+                $fail++
+                if ($r.AccessDenied) { $accessDenied = $true }
+                if ($errors.Count -lt 3 -and $r.Message) { $errors += ($f.FullName + ': ' + $r.Message) }
+            }
+            try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+        }
+        for ($i = $tree.Dirs.Count - 1; $i -ge 0; $i--) {
+            try {
+                $d = $tree.Dirs[$i]
+                if ($d -and $d.FullName) {
+                    $dp = [string]$d.FullName
+                    if (-not (Test-PathIsReparse $dp)) {
+                        if ([System.IO.Directory]::Exists($dp)) { [System.IO.Directory]::Delete($dp, $false) }
+                    }
+                }
+            } catch {}
+        }
+        return @{ Ok = $ok; Fail = $fail; Bytes = $freed; Errors = @($errors); AccessDenied = $accessDenied }
+    }
+    $items = @()
+    if ($Target.Mode -eq 'all') {
+        try {
+            $items = @(Get-ChildItem -LiteralPath $path -Force -ErrorAction Stop)
+        } catch {
+            if (Test-AccessDeniedException $_.Exception) { $accessDenied = $true }
+            $errors += ($path + ': ' + [string]$_.Exception.Message)
+            return @{ Ok = 0; Fail = 1; Bytes = [int64]0; Errors = @($errors); AccessDenied = $accessDenied }
+        }
     } elseif ($Target.Mode -eq 'cachefiles') {
-        try { $items = @(Get-ChildItem -LiteralPath $Target.Path -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^(thumbcache|iconcache)_.*\.db$' -and $_.LastWriteTimeUtc -lt $Target.Cutoff }) } catch { $items = @() }
+        $cut = Convert-ToUtcTime ([datetime]$Target.Cutoff)
+        try {
+            $items = @(Get-ChildItem -LiteralPath $path -File -Force -ErrorAction Stop | Where-Object {
+                ($_.Name -match '^(thumbcache|iconcache)_.*\.db$') -and ($_.LastWriteTimeUtc -lt $cut) -and (($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq 0)
+            })
+        } catch {
+            if (Test-AccessDeniedException $_.Exception) { $accessDenied = $true }
+            $errors += ($path + ': ' + [string]$_.Exception.Message)
+            return @{ Ok = 0; Fail = 1; Bytes = [int64]0; Errors = @($errors); AccessDenied = $accessDenied }
+        }
     }
     foreach ($i in $items) {
-        $r = Remove-ItemCounted $i
-        if ($r.Ok) { $ok++; $freed += $r.Bytes } else { $fail++ }
-        [System.Windows.Forms.Application]::DoEvents()
+        $r = Remove-ProtectedItem $i
+        $freed += [int64]$r.Bytes
+        if ($r.Ok) {
+            $c = [int]$r.Count
+            if ($c -le 0) { $c = 1 }
+            $ok += $c
+        } else {
+            $fail++
+            if ($r.AccessDenied) { $accessDenied = $true }
+            if ($errors.Count -lt 3 -and $r.Message) { $errors += ($i.FullName + ': ' + $r.Message) }
+        }
+        try { [System.Windows.Forms.Application]::DoEvents() } catch {}
     }
-    return @{ Ok = $ok; Fail = $fail; Bytes = $freed }
+    return @{ Ok = $ok; Fail = $fail; Bytes = $freed; Errors = @($errors); AccessDenied = $accessDenied }
 }
 
 function Clear-Category {
     param($Def)
     if ($Def.Kind -eq 'recycle') {
         $before = Get-RecycleInfo
-        if ($before.Count -eq 0) { return @{ Ok = 0; Fail = 0; Bytes = [int64]0; Empty = $true } }
-        try {
-            Clear-RecycleBin -DriveLetter C -Force -Confirm:$false -ErrorAction Stop
-            return @{ Ok = [int]$before.Count; Fail = 0; Bytes = [int64]$before.Bytes; Empty = $false }
-        } catch {
-            return @{ Ok = 0; Fail = 1; Bytes = [int64]0; Empty = $false; Error = $_.Exception.Message }
+        if ($before.Error) {
+            return @{ Ok = 0; Fail = 1; Bytes = [int64]0; Empty = $false; Error = [string]$before.Error }
         }
+        if ($before.Count -eq 0) {
+            return @{ Ok = 0; Fail = 0; Bytes = [int64]0; Empty = $true }
+        }
+        $cmd = Get-Command -Name 'Clear-RecycleBin' -ErrorAction SilentlyContinue
+        if (-not $cmd) {
+            return @{ Ok = 0; Fail = 1; Bytes = [int64]0; Empty = $false; Error = 'Очистка корзины недоступна: командлет Clear-RecycleBin не найден в системе.' }
+        }
+        $clearOk = $false
+        $clearErr = ''
+        try {
+            Clear-RecycleBin -Force -Confirm:$false -ErrorAction Stop
+            $clearOk = $true
+        } catch {
+            $clearErr = [string]$_.Exception.Message
+            if (-not $clearErr) { $clearErr = 'Не удалось очистить корзину.' }
+        }
+        Start-Sleep -Milliseconds 100
+        $after = Get-RecycleInfo
+        if ($after.Error) {
+            if ($clearOk) {
+                return @{ Ok = [int]$before.Count; Fail = 0; Bytes = [int64]$before.Bytes; Empty = $false }
+            }
+            return @{ Ok = 0; Fail = 1; Bytes = [int64]0; Empty = $false; Error = $clearErr }
+        }
+        $removedCount = [int]$before.Count - [int]$after.Count
+        if ($removedCount -lt 0) { $removedCount = 0 }
+        $removedBytes = [int64]$before.Bytes - [int64]$after.Bytes
+        if ($removedBytes -lt 0) { $removedBytes = [int64]0 }
+        if ($clearOk -and $after.Count -eq 0) {
+            return @{ Ok = [int]$before.Count; Fail = 0; Bytes = [int64]$before.Bytes; Empty = $false }
+        }
+        if ($clearOk) {
+            return @{ Ok = $removedCount; Fail = [int]$after.Count; Bytes = $removedBytes; Empty = $false; Error = 'Часть элементов корзины не удалось удалить (возможно, они используются другой программой).' }
+        }
+        return @{ Ok = $removedCount; Fail = 1; Bytes = $removedBytes; Empty = $false; Error = $clearErr }
     }
-    $ok = 0; $fail = 0; $freed = [int64]0
+    $ok = 0
+    $fail = 0
+    $freed = [int64]0
+    $errors = @()
+    $accessDenied = $false
     foreach ($t in (Get-CategoryTargets $Def)) {
         $r = Clear-Target $t
-        $ok += [int]$r.Ok; $fail += [int]$r.Fail; $freed += [int64]$r.Bytes
+        $ok += [int]$r.Ok
+        $fail += [int]$r.Fail
+        $freed += [int64]$r.Bytes
+        if ($r.ContainsKey('AccessDenied') -and $r.AccessDenied) { $accessDenied = $true }
+        if ($r.Errors) {
+            foreach ($e in $r.Errors) {
+                if ($errors.Count -lt 3) { $errors += [string]$e }
+            }
+        }
     }
-    return @{ Ok = $ok; Fail = $fail; Bytes = $freed; Empty = $false }
+    $res = @{ Ok = $ok; Fail = $fail; Bytes = $freed; Empty = $false }
+    if ($accessDenied) { $res.AccessDenied = $true }
+    if ($errors.Count -gt 0) { $res.Error = ($errors -join '; ') }
+    return $res
 }
 
 function Clear-OldInDir {
     param([string]$Path, [datetime]$Cutoff)
-    $items = @()
-    if (Test-Path -LiteralPath $Path) {
-        $items = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $Cutoff })
+    $freed = [int64]0
+    $ok = 0
+    $fail = 0
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return @{ Ok = 0; Fail = 0; Bytes = [int64]0 }
     }
-    $freed = [int64]0; $ok = 0; $fail = 0
-    foreach ($i in $items) {
-        $r = Remove-ItemCounted $i
-        if ($r.Ok) { $ok++; $freed += $r.Bytes } else { $fail++ }
-        [System.Windows.Forms.Application]::DoEvents()
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return @{ Ok = 0; Fail = 0; Bytes = [int64]0 }
     }
-    return @{ Ok = $ok; Fail = $fail; Bytes = $freed }
+    if (Test-PathIsReparse $Path) {
+        return @{ Ok = 0; Fail = 0; Bytes = [int64]0 }
+    }
+    $cut = Convert-ToUtcTime $Cutoff
+    $tree = Get-OldTreeData -Path $Path -CutoffUtc $cut
+    foreach ($f in $tree.Files) {
+        $r = Remove-ProtectedItem $f
+        $freed += [int64]$r.Bytes
+        if ($r.Ok) {
+            $c = [int]$r.Count
+            if ($c -le 0) { $c = 1 }
+            $ok += $c
+        } else { $fail++ }
+        try { [System.Windows.Forms.Application]::DoEvents() } catch {}
+    }
+    for ($i = $tree.Dirs.Count - 1; $i -ge 0; $i--) {
+        try {
+            $d = $tree.Dirs[$i]
+            if ($d -and $d.FullName) {
+                $dp = [string]$d.FullName
+                if (-not (Test-PathIsReparse $dp)) {
+                    if ([System.IO.Directory]::Exists($dp)) { [System.IO.Directory]::Delete($dp, $false) }
+                }
+            }
+        } catch {}
+    }
+    $res = @{ Ok = $ok; Fail = $fail; Bytes = $freed }
+    if ($tree.AccessDenied) { $res.AccessDenied = $true }
+    return $res
 }
 
 function Get-WindowsOldBytes {
     try {
+        if (Test-PathIsReparse 'C:\Windows.old') { return [int64]0 }
         if (Test-Path -LiteralPath 'C:\Windows.old') { return [int64]([MultiCleanNative]::ScanDirectory('C:\Windows.old').Bytes) }
     } catch {}
     return [int64]0
 }
 
+function Enter-HistoryMutex {
+    try {
+        $m = New-Object System.Threading.Mutex -ArgumentList $false, 'Local\MultiCleanHistory'
+        $acquired = $false
+        try { $acquired = $m.WaitOne(2000) }
+        catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+        if ($acquired) { return $m }
+        try { $m.Dispose() } catch {}
+        return $null
+    } catch { return $null }
+}
+
+function Exit-HistoryMutex {
+    param($Mutex)
+    if ($null -ne $Mutex) {
+        try { $Mutex.ReleaseMutex() } catch {}
+        try { $Mutex.Dispose() } catch {}
+    }
+}
+
+function Read-HistoryLines {
+    $result = New-Object 'System.Collections.Generic.List[string]'
+    try {
+        if (Test-Path -LiteralPath $script:HistoryPath) {
+            $raw = [System.IO.File]::ReadAllLines($script:HistoryPath, [System.Text.Encoding]::UTF8)
+            foreach ($line in $raw) {
+                if ($null -ne $line -and $line.Trim() -ne '') { $result.Add($line) }
+            }
+        }
+    } catch {}
+    $arr = [string[]]$result.ToArray()
+    return $arr
+}
+
+function Write-HistoryLines {
+    param([string[]]$Lines)
+    $dir = Split-Path -Path $script:HistoryPath -Parent
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
+    if ($null -eq $Lines) { $Lines = [string[]]@() }
+    $tmp = $script:HistoryPath + '.tmp.' + $PID
+    try {
+        [System.IO.File]::WriteAllLines($tmp, $Lines, $utf8)
+        if (Test-Path -LiteralPath $script:HistoryPath) {
+            try { [System.IO.File]::Replace($tmp, $script:HistoryPath, $null) }
+            catch {
+                [System.IO.File]::Copy($tmp, $script:HistoryPath, $true)
+                try { [System.IO.File]::Delete($tmp) } catch {}
+            }
+        } else {
+            [System.IO.File]::Move($tmp, $script:HistoryPath)
+        }
+    } catch {
+        try { if (Test-Path -LiteralPath $tmp) { [System.IO.File]::Delete($tmp) } } catch {}
+        throw
+    }
+}
+
 function Add-HistoryEntry {
     param([string]$Action, [int64]$Freed, [int]$Ok, [int]$Fail, [string]$Details = '')
+    $m = Enter-HistoryMutex
     try {
-        $dir = Split-Path -Path $script:HistoryPath -Parent
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $now = Get-Date
         $entry = [ordered]@{
-            time = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+            time = $now.ToString('yyyy-MM-dd HH:mm:ss')
+            timeUtc = $now.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+            timeWithOffset = $now.ToString('yyyy-MM-ddTHH:mm:sszzz')
             action = $Action
             freed = $Freed
             ok = $Ok
             fail = $Fail
             details = $Details
         }
-        Add-Content -LiteralPath $script:HistoryPath -Value ($entry | ConvertTo-Json -Compress) -Encoding UTF8
-    } catch {}
+        $json = $entry | ConvertTo-Json -Compress
+        $lines = @(Read-HistoryLines)
+        $lines += [string]$json
+        if ($lines.Count -gt $script:HistoryMaxEntries) {
+            $start = $lines.Count - $script:HistoryMaxEntries
+            $lines = @($lines[$start..($lines.Count - 1)])
+        }
+        Write-HistoryLines -Lines ([string[]]$lines)
+    } catch {} finally { Exit-HistoryMutex $m }
 }
 
 function Get-HistoryEntries {
+    $parsed = New-Object 'System.Collections.Generic.List[object]'
+    $m = Enter-HistoryMutex
+    try {
+        $lines = @(Read-HistoryLines)
+        foreach ($line in $lines) {
+            if ($null -eq $line -or $line.Trim() -eq '') { continue }
+            try {
+                $obj = $line | ConvertFrom-Json
+                if ($null -ne $obj) { $parsed.Add($obj) }
+            } catch {}
+        }
+    } catch {} finally { Exit-HistoryMutex $m }
+    $arr = $parsed.ToArray()
+    if ($arr.Count -gt $script:HistoryMaxEntries) {
+        $start = $arr.Count - $script:HistoryMaxEntries
+        $arr = @($arr[$start..($arr.Count - 1)])
+    }
+    return $arr
+}
+
+function Clear-HistoryFile {
+    $m = Enter-HistoryMutex
+    try {
+        if (Test-Path -LiteralPath $script:HistoryPath) { Remove-Item -LiteralPath $script:HistoryPath -Force -ErrorAction Stop }
+    } catch {} finally { Exit-HistoryMutex $m }
+}
+
+function Get-PowerPlans {
     $list = @()
     try {
-        if (Test-Path -LiteralPath $script:HistoryPath) {
-            Get-Content -LiteralPath $script:HistoryPath -Encoding UTF8 -ErrorAction SilentlyContinue | ForEach-Object {
-                if ($_.Trim() -ne '') {
-                    try { $list += ($_ | ConvertFrom-Json) } catch {}
-                }
+        $out = & powercfg /list 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $out) { return @() }
+        foreach ($line in @($out)) {
+            $s = [string]$line
+            if ($s -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') {
+                $guid = $Matches[1].ToLowerInvariant()
+                $name = ''
+                if ($s -match '\(([^()]*)\)') { $name = $Matches[1].Trim() }
+                $active = ($s.TrimEnd() -match '\*\s*$')
+                $list += [pscustomobject]@{ Guid = $guid; Name = $name; Active = $active }
             }
         }
     } catch {}
     return @($list)
-}
-
-function Clear-HistoryFile {
-    try { if (Test-Path -LiteralPath $script:HistoryPath) { Remove-Item -LiteralPath $script:HistoryPath -Force -ErrorAction Stop } } catch {}
 }
 
 function Get-ActivePowerPlan {
@@ -716,10 +1807,10 @@ function Get-ActivePowerPlan {
         $out = & powercfg /getactivescheme 2>$null
         if ($LASTEXITCODE -eq 0 -and $out) {
             $s = ($out | Out-String).Trim()
-            if ($s -match '([0-9a-fA-F-]{36})\s*(?:\((.*)\))?') {
+            if ($s -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\s*(?:\((.*)\))?') {
                 $guid = $Matches[1]
                 $name = ''
-                if ($Matches.ContainsKey(2) -and $Matches[2]) { $name = $Matches[2].Trim() }
+                if ($Matches.ContainsKey(2) -and $Matches[2]) { $name = $Matches[2].Trim().TrimEnd('*').Trim() }
                 return [pscustomobject]@{ Guid = $guid; Name = $name; Raw = $s }
             }
         }
@@ -732,24 +1823,63 @@ $script:PowerPlanHigh = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
 
 function Set-PowerPlan {
     param([string]$Guid)
+    if ([string]::IsNullOrWhiteSpace($Guid)) {
+        return @{ Ok = $false; Message = 'Не указан идентификатор схемы питания.' }
+    }
+    $g = $Guid.Trim().Trim([char[]]'{}').ToLowerInvariant()
+    $plans = @(Get-PowerPlans)
+    if ($plans.Count -gt 0) {
+        $found = $null
+        foreach ($p in $plans) {
+            if ($p.Guid -eq $g) { $found = $p; break }
+        }
+        if ($null -eq $found) {
+            $msg = 'Схема питания с указанным идентификатором не найдена в системе.'
+            if ($g -eq $script:PowerPlanHigh) { $msg = 'Схема питания «Высокая производительность» не найдена в системе. Возможно, она скрыта или недоступна на этом компьютере.' }
+            elseif ($g -eq $script:PowerPlanBalanced) { $msg = 'Схема питания «Сбалансированная» не найдена в системе.' }
+            return @{ Ok = $false; Message = $msg; NotFound = $true }
+        }
+    }
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
     try {
-        $out = & powercfg /setactive $Guid 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 0) { return @{ Ok = $true; Message = '' } }
-        return @{ Ok = $false; Message = $out.Trim() }
-    } catch { return @{ Ok = $false; Message = $_.Exception.Message } }
+        $out = & powercfg /setactive $g 2>&1
+        $code = $LASTEXITCODE
+        $text = (($out | Out-String).Trim())
+        if ($code -ne 0) {
+            if (-not $text) { $text = 'powercfg завершился с кодом ' + $code + '.' }
+            return @{ Ok = $false; Message = $text }
+        }
+        $active = Get-ActivePowerPlan
+        if ($active.Guid -and ($active.Guid.ToLowerInvariant() -ne $g)) {
+            return @{ Ok = $false; Message = 'План питания не изменился: активной осталась другая схема.' }
+        }
+        return @{ Ok = $true; Message = '' }
+    } catch {
+        return @{ Ok = $false; Message = [string]$_.Exception.Message }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
 }
 
 function Invoke-RamTrim {
     $before = Get-MemoryInfo
     [int]$trimmed = 0
     [long]$reportedFreed = 0
-    try { $reportedFreed = [MultiCleanNative]::TrimWorkingSets([ref]$trimmed) } catch {}
+    $trimOk = $false
+    try {
+        $reportedFreed = [MultiCleanNative]::TrimWorkingSets([ref]$trimmed)
+        $trimOk = $true
+    } catch {}
     Start-Sleep -Milliseconds 250
     $after = Get-MemoryInfo
-    $freedByMem = [int64](($before.Used - $after.Used) * 1GB)
-    if ($freedByMem -lt 0) { $freedByMem = 0 }
-    $freed = $freedByMem
-    if ($freed -eq 0 -and $reportedFreed -gt 0) { $freed = $reportedFreed }
+    $freed = [int64]$reportedFreed
+    if ($freed -lt 0) { $freed = 0 }
+    if (-not $trimOk) {
+        $freedByMem = [int64](($before.Used - $after.Used) * 1GB)
+        if ($freedByMem -lt 0) { $freedByMem = 0 }
+        $freed = $freedByMem
+    }
     return [pscustomobject]@{ Trimmed = $trimmed; FreedBytes = [int64]$freed; Before = $before.Used; After = $after.Used }
 }
 
@@ -829,6 +1959,7 @@ public class RoundButton : Button
 {
     private bool _hover;
     private bool _down;
+    private bool _active;
 
     public int CornerRadius { get; set; }
     public Color HoverColor { get; set; }
@@ -836,9 +1967,11 @@ public class RoundButton : Button
     public Color DisabledFill { get; set; }
     public Color DisabledText { get; set; }
     public Color BorderColor { get; set; }
+    public Color DisabledBorderColor { get; set; }
+    public Color FocusColor { get; set; }
     public int BorderThickness { get; set; }
     public ContentAlignment CaptionAlign { get; set; }
-    public bool Active { get; set; }
+    public bool Active { get { return _active; } set { _active = value; Invalidate(); } }
 
     public RoundButton()
     {
@@ -852,6 +1985,8 @@ public class RoundButton : Button
         DisabledFill = Color.Empty;
         DisabledText = Color.Empty;
         BorderColor = Color.Empty;
+        DisabledBorderColor = Color.FromArgb(90, 107, 128);
+        FocusColor = Color.FromArgb(125, 211, 252);
         CaptionAlign = ContentAlignment.MiddleCenter;
         Cursor = Cursors.Hand;
     }
@@ -881,16 +2016,21 @@ public class RoundButton : Button
         using (GraphicsPath path = MultiCleanDrawing.RoundedRect(rect, CornerRadius))
         {
             using (SolidBrush brush = new SolidBrush(fill)) { g.FillPath(brush, path); }
-            if (BorderThickness > 0 && !BorderColor.IsEmpty)
+            if (BorderThickness > 0)
             {
-                Color bc = Enabled ? BorderColor : Color.FromArgb(58, 72, 92);
-                using (Pen pen = new Pen(bc, BorderThickness)) { g.DrawPath(pen, path); }
+                Color bc = Enabled ? BorderColor : DisabledBorderColor;
+                if (bc.IsEmpty) bc = BorderColor;
+                if (!bc.IsEmpty)
+                {
+                    using (Pen pen = new Pen(bc, BorderThickness)) { g.DrawPath(pen, path); }
+                }
             }
             if (Focused && ShowFocusCues && Enabled)
             {
                 Rectangle fr = new Rectangle(rect.X + 3, rect.Y + 3, Math.Max(1, rect.Width - 6), Math.Max(1, rect.Height - 6));
+                Color fc = FocusColor.IsEmpty ? ForeColor : FocusColor;
                 using (GraphicsPath fp = MultiCleanDrawing.RoundedRect(fr, Math.Max(1, CornerRadius - 3)))
-                using (Pen pen = new Pen(Color.FromArgb(190, 255, 255, 255), 1f))
+                using (Pen pen = new Pen(Color.FromArgb(230, fc), 1f))
                 {
                     pen.DashStyle = DashStyle.Dot;
                     g.DrawPath(pen, fp);
@@ -933,6 +2073,10 @@ public class ThemedCheckBox : CheckBox
     public Color DisabledBoxBorderColor { get; set; }
     public Color CheckedColor { get; set; }
     public Color CheckColor { get; set; }
+    public Color DisabledCheckFill { get; set; }
+    public Color DisabledCheckBorder { get; set; }
+    public Color DisabledCheckColor { get; set; }
+    public Color FocusColor { get; set; }
 
     public ThemedCheckBox()
     {
@@ -940,15 +2084,19 @@ public class ThemedCheckBox : CheckBox
         FlatStyle = FlatStyle.Flat;
         Cursor = Cursors.Hand;
         AutoCheck = true;
-        TextColor = Color.Empty;
-        DisabledTextColor = Color.Empty;
-        BoxColor = Color.Empty;
-        BoxBorderColor = Color.Empty;
-        HoverBoxBorderColor = Color.Empty;
-        DisabledBoxColor = Color.Empty;
-        DisabledBoxBorderColor = Color.Empty;
-        CheckedColor = Color.Empty;
-        CheckColor = Color.Empty;
+        TextColor = SystemColors.ControlText;
+        DisabledTextColor = SystemColors.GrayText;
+        BoxColor = SystemColors.Window;
+        BoxBorderColor = Color.FromArgb(116, 144, 180);
+        HoverBoxBorderColor = Color.FromArgb(37, 99, 235);
+        DisabledBoxColor = Color.FromArgb(238, 242, 248);
+        DisabledBoxBorderColor = Color.FromArgb(180, 194, 214);
+        CheckedColor = Color.FromArgb(37, 99, 235);
+        CheckColor = Color.White;
+        DisabledCheckFill = Color.FromArgb(184, 198, 218);
+        DisabledCheckBorder = Color.FromArgb(138, 157, 184);
+        DisabledCheckColor = Color.FromArgb(66, 82, 107);
+        FocusColor = Color.FromArgb(37, 99, 235);
     }
 
     protected override void OnMouseEnter(EventArgs e) { _hover = true; Invalidate(); base.OnMouseEnter(e); }
@@ -971,8 +2119,8 @@ public class ThemedCheckBox : CheckBox
         Rectangle boxRect = new Rectangle(bx, by, box, box);
         bool on = Checked;
 
-        Color fill = on ? (Enabled ? CheckedColor : Color.FromArgb(76, 112, 140)) : (Enabled ? BoxColor : DisabledBoxColor);
-        Color border = on ? (Enabled ? CheckedColor : Color.FromArgb(120, 154, 188)) : (!Enabled ? DisabledBoxBorderColor : (_hover ? HoverBoxBorderColor : BoxBorderColor));
+        Color fill = on ? (Enabled ? CheckedColor : DisabledCheckFill) : (Enabled ? BoxColor : DisabledBoxColor);
+        Color border = on ? (Enabled ? CheckedColor : DisabledCheckBorder) : (!Enabled ? DisabledBoxBorderColor : (_hover ? HoverBoxBorderColor : BoxBorderColor));
 
         using (GraphicsPath path = MultiCleanDrawing.RoundedRect(boxRect, 5))
         {
@@ -980,7 +2128,7 @@ public class ThemedCheckBox : CheckBox
             using (Pen pen = new Pen(border, 1.5f)) { g.DrawPath(pen, path); }
             if (on)
             {
-                Color cc = Enabled ? CheckColor : Color.FromArgb(220, 232, 245);
+                Color cc = Enabled ? CheckColor : DisabledCheckColor;
                 using (Pen cp = new Pen(cc, 2.2f))
                 {
                     cp.StartCap = LineCap.Round;
@@ -1005,7 +2153,8 @@ public class ThemedCheckBox : CheckBox
         if (Focused && ShowFocusCues && Enabled)
         {
             Rectangle focusRect = new Rectangle(1, 2, Math.Max(1, Width - 3), Math.Max(1, Height - 5));
-            using (Pen fp = new Pen(Color.FromArgb(160, 125, 211, 252), 1f))
+            Color fc = FocusColor.IsEmpty ? CheckedColor : FocusColor;
+            using (Pen fp = new Pen(fc, 1f))
             {
                 fp.DashStyle = DashStyle.Dot;
                 g.DrawRectangle(fp, focusRect);
@@ -1068,6 +2217,8 @@ public class ScoreGauge : Control
 {
     private int _value = 0;
     private string _caption = "";
+    private Font _valFont;
+    private Font _capFont;
 
     public int Value
     {
@@ -1086,6 +2237,8 @@ public class ScoreGauge : Control
     public Color YellowColor { get; set; }
     public Color RedColor { get; set; }
     public Color AccentColor { get; set; }
+    public Color AccentCaptionColor { get; set; }
+    public Color RedCaptionColor { get; set; }
 
     public ScoreGauge()
     {
@@ -1097,6 +2250,18 @@ public class ScoreGauge : Control
         YellowColor = Color.Goldenrod;
         RedColor = Color.IndianRed;
         AccentColor = Color.DodgerBlue;
+        AccentCaptionColor = Color.FromArgb(96, 165, 250);
+        RedCaptionColor = Color.FromArgb(248, 113, 113);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            if (_valFont != null) { _valFont.Dispose(); _valFont = null; }
+            if (_capFont != null) { _capFont.Dispose(); _capFont = null; }
+        }
+        base.Dispose(disposing);
     }
 
     protected override void OnPaint(PaintEventArgs e)
@@ -1111,8 +2276,7 @@ public class ScoreGauge : Control
         if (size < 64) size = 64;
         int cx = w / 2;
         int rectY = 22;
-        Rectangle arcRect = new Rectangle(cx - size / 2, rectY, size, size) ;
-        arcRect = new Rectangle(cx - size / 2, rectY, size, size);
+        Rectangle arcRect = new Rectangle(cx - size / 2, rectY, size, size);
         using (Pen trackPen = new Pen(TrackColor, 11f))
         {
             trackPen.StartCap = LineCap.Round;
@@ -1120,6 +2284,9 @@ public class ScoreGauge : Control
             g.DrawArc(trackPen, arcRect, 150f, 240f);
         }
         Color col = Value >= 85 ? GreenColor : (Value >= 70 ? AccentColor : (Value >= 50 ? YellowColor : RedColor));
+        Color capCol = col;
+        if (Value >= 70 && Value < 85) { if (!AccentCaptionColor.IsEmpty) capCol = AccentCaptionColor; }
+        else if (Value < 50) { if (!RedCaptionColor.IsEmpty) capCol = RedCaptionColor; }
         float sweep = 240f * (float)Value / 100f;
         if (sweep > 0.5f)
         {
@@ -1130,25 +2297,25 @@ public class ScoreGauge : Control
                 g.DrawArc(p, arcRect, 150f, sweep);
             }
         }
-        using (Font fVal = new Font("Segoe UI", 24, FontStyle.Bold))
+        if (_valFont == null) _valFont = new Font("Segoe UI", 24, FontStyle.Bold);
         using (SolidBrush brVal = new SolidBrush(TextColor))
         using (StringFormat sf = new StringFormat())
         {
             sf.Alignment = StringAlignment.Center;
             sf.LineAlignment = StringAlignment.Center;
             Rectangle valRect = new Rectangle(0, rectY + size / 2 - 26, w, 52);
-            g.DrawString(Value.ToString(), fVal, brVal, valRect, sf);
+            g.DrawString(Value.ToString(), _valFont, brVal, valRect, sf);
         }
         if (!string.IsNullOrEmpty(Caption))
         {
-            using (Font fCap = new Font("Segoe UI Semibold", 10, FontStyle.Bold))
-            using (SolidBrush brCap = new SolidBrush(col))
+            if (_capFont == null) _capFont = new Font("Segoe UI Semibold", 10, FontStyle.Bold);
+            using (SolidBrush brCap = new SolidBrush(capCol))
             using (StringFormat sf2 = new StringFormat())
             {
                 sf2.Alignment = StringAlignment.Center;
                 sf2.LineAlignment = StringAlignment.Center;
                 Rectangle capRect = new Rectangle(0, rectY + size - 8, w, 26);
-                g.DrawString(Caption, fCap, brCap, capRect, sf2);
+                g.DrawString(Caption, _capFont, brCap, capRect, sf2);
             }
         }
     }
@@ -1159,6 +2326,9 @@ public class SparkChart : Control
     private List<double> _cpu = new List<double>();
     private List<double> _ram = new List<double>();
     private const int MaxSamples = 60;
+    private Font _legendFont;
+    private Font _smallFont;
+    private Font _emptyFont;
 
     public Color BgColor { get; set; }
     public Color GridColor { get; set; }
@@ -1176,6 +2346,17 @@ public class SparkChart : Control
         MutedColor = Color.Gray;
         CpuColor = Color.DodgerBlue;
         RamColor = Color.LimeGreen;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            if (_legendFont != null) { _legendFont.Dispose(); _legendFont = null; }
+            if (_smallFont != null) { _smallFont.Dispose(); _smallFont = null; }
+            if (_emptyFont != null) { _emptyFont.Dispose(); _emptyFont = null; }
+        }
+        base.Dispose(disposing);
     }
 
     public void AddSample(double cpu, double ram)
@@ -1229,59 +2410,61 @@ public class SparkChart : Control
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.Clear(BgColor);
 
+        if (_legendFont == null) _legendFont = new Font("Segoe UI Semibold", 9, FontStyle.Bold);
+        if (_smallFont == null) _smallFont = new Font("Segoe UI", 8);
+        if (_emptyFont == null) _emptyFont = new Font("Segoe UI", 9);
+
         int plotLeft = 38;
         int plotTop = 28;
         int plotRight = 10;
         int plotBottom = 10;
         Rectangle plot = new Rectangle(plotLeft, plotTop, Math.Max(20, Width - plotLeft - plotRight), Math.Max(20, Height - plotTop - plotBottom));
 
-        using (Font fLegend = new Font("Segoe UI Semibold", 9, FontStyle.Bold))
-        using (Font fSmall = new Font("Segoe UI", 8))
+        double lastCpu = _cpu.Count > 0 ? _cpu[_cpu.Count - 1] : 0;
+        double lastRam = _ram.Count > 0 ? _ram[_ram.Count - 1] : 0;
+        string cpuText = _cpu.Count > 0 ? ("CPU  " + ((int)Math.Round(lastCpu)) + "%") : "CPU  —";
+        string ramText = _ram.Count > 0 ? ("RAM  " + ((int)Math.Round(lastRam)) + "%") : "RAM  —";
+        using (SolidBrush bCpu = new SolidBrush(CpuColor)) { g.DrawString(cpuText, _legendFont, bCpu, plot.Left, 4); }
+        float cpuW = g.MeasureString(cpuText, _legendFont).Width;
+        using (SolidBrush bRam = new SolidBrush(RamColor)) { g.DrawString(ramText, _legendFont, bRam, plot.Left + cpuW + 18, 4); }
+        using (SolidBrush bMuted = new SolidBrush(MutedColor))
+        using (StringFormat sfRight = new StringFormat())
         {
-            double lastCpu = _cpu.Count > 0 ? _cpu[_cpu.Count - 1] : 0;
-            double lastRam = _ram.Count > 0 ? _ram[_ram.Count - 1] : 0;
-            string cpuText = _cpu.Count > 0 ? ("CPU  " + ((int)Math.Round(lastCpu)) + "%") : "CPU  —";
-            string ramText = _ram.Count > 0 ? ("RAM  " + ((int)Math.Round(lastRam)) + "%") : "RAM  —";
-            using (SolidBrush bCpu = new SolidBrush(CpuColor)) { g.DrawString(cpuText, fLegend, bCpu, plot.Left, 4); }
-            float cpuW = g.MeasureString(cpuText, fLegend).Width;
-            using (SolidBrush bRam = new SolidBrush(RamColor)) { g.DrawString(ramText, fLegend, bRam, plot.Left + cpuW + 18, 4); }
-            using (SolidBrush bMuted = new SolidBrush(MutedColor))
-            {
-                StringFormat sfRight = new StringFormat();
-                sfRight.Alignment = StringAlignment.Far;
-                g.DrawString("60 с", fSmall, bMuted, new RectangleF(plot.Right - 60, 6, 60, 16), sfRight);
-            }
+            sfRight.Alignment = StringAlignment.Far;
+            sfRight.LineAlignment = StringAlignment.Center;
+            g.DrawString("60 с", _smallFont, bMuted, new RectangleF(plot.Right - 60, 6, 60, 16), sfRight);
+        }
 
-            using (Pen gridPen = new Pen(GridColor, 1f))
-            using (SolidBrush bMuted = new SolidBrush(MutedColor))
+        using (Pen gridPen = new Pen(GridColor, 1f))
+        using (SolidBrush bMuted = new SolidBrush(MutedColor))
+        {
+            int[] marks = new int[] { 0, 50, 100 };
+            for (int i = 0; i < marks.Length; i++)
             {
-                int[] marks = new int[] { 0, 50, 100 };
-                for (int i = 0; i < marks.Length; i++)
+                int val = marks[i];
+                int y = plot.Bottom - (int)Math.Round(plot.Height * (val / 100.0));
+                gridPen.DashStyle = (val == 0) ? DashStyle.Solid : DashStyle.Dot;
+                g.DrawLine(gridPen, plot.Left, y, plot.Right, y);
+                using (StringFormat sf = new StringFormat())
                 {
-                    int val = marks[i];
-                    int y = plot.Bottom - (int)Math.Round(plot.Height * (val / 100.0));
-                    gridPen.DashStyle = (val == 0) ? DashStyle.Solid : DashStyle.Dot;
-                    g.DrawLine(gridPen, plot.Left, y, plot.Right, y);
-                    StringFormat sf = new StringFormat();
                     sf.Alignment = StringAlignment.Far;
                     sf.LineAlignment = StringAlignment.Center;
-                    g.DrawString(val + "%", fSmall, bMuted, new RectangleF(0, y - 8, plotLeft - 5, 16), sf);
+                    g.DrawString(val + "%", _smallFont, bMuted, new RectangleF(0, y - 8, plotLeft - 5, 16), sf);
                 }
             }
+        }
 
-            DrawSeries(g, _cpu, CpuColor, plot);
-            DrawSeries(g, _ram, RamColor, plot);
+        DrawSeries(g, _cpu, CpuColor, plot);
+        DrawSeries(g, _ram, RamColor, plot);
 
-            if (_cpu.Count == 0 && _ram.Count == 0)
+        if (_cpu.Count == 0 && _ram.Count == 0)
+        {
+            using (SolidBrush bMuted = new SolidBrush(MutedColor))
+            using (StringFormat sfC = new StringFormat())
             {
-                using (SolidBrush bMuted = new SolidBrush(MutedColor))
-                using (Font fEmpty = new Font("Segoe UI", 9))
-                using (StringFormat sfC = new StringFormat())
-                {
-                    sfC.Alignment = StringAlignment.Center;
-                    sfC.LineAlignment = StringAlignment.Center;
-                    g.DrawString("Сбор данных…", fEmpty, bMuted, plot, sfC);
-                }
+                sfC.Alignment = StringAlignment.Center;
+                sfC.LineAlignment = StringAlignment.Center;
+                g.DrawString("Сбор данных…", _emptyFont, bMuted, plot, sfC);
             }
         }
     }
@@ -1295,6 +2478,9 @@ $script:Themes = @{
         Text = '#e6edf3'; Muted = '#93a4b8'; Accent = '#3b82f6'; AccentHover = '#4b8ff7'; AccentText = '#ffffff'
         Green = '#22c55e'; Yellow = '#eab308'; Red = '#ef4444'; Blue = '#60a5fa'
         InputBg = '#0a0f17'; LogText = '#c9d1d9'
+        LogOk = '#6ee7b7'; LogWarn = '#fcd34d'; LogErr = '#f87171'; LogHead = '#7dd3fc'; LogInfo = '#c9d1d9'
+        FocusColor = '#ffffff'; DisabledBorderColor = '#5f7594'
+        DisabledCheckFill = '#31465d'; DisabledCheckBorder = '#4d6684'; DisabledCheckColor = '#c4d4e6'
         ButtonBg = '#1f2a3c'; ButtonHover = '#2b3a52'; ButtonBorder = '#34445c'; ButtonFg = '#e2e8f0'
         PrimaryBg = '#2563eb'; PrimaryHover = '#3b82f6'; PrimaryBorder = '#4f8ef7'; PrimaryFg = '#ffffff'
         DangerBg = '#3a1f24'; DangerBorder = '#7f3440'; DangerFg = '#fca5a5'
@@ -1308,6 +2494,9 @@ $script:Themes = @{
         Text = '#142033'; Muted = '#5c6b82'; Accent = '#2563eb'; AccentHover = '#1d4ed8'; AccentText = '#ffffff'
         Green = '#15803d'; Yellow = '#b45309'; Red = '#dc2626'; Blue = '#2563eb'
         InputBg = '#ffffff'; LogText = '#1f2937'
+        LogOk = '#047857'; LogWarn = '#b45309'; LogErr = '#b91c1c'; LogHead = '#1d4ed8'; LogInfo = '#1f2937'
+        FocusColor = '#142033'; DisabledBorderColor = '#b3c1d4'
+        DisabledCheckFill = '#b8c6da'; DisabledCheckBorder = '#8a9db8'; DisabledCheckColor = '#42526b'
         ButtonBg = '#e8eef7'; ButtonHover = '#dbe6f5'; ButtonBorder = '#c3d2e6'; ButtonFg = '#142033'
         PrimaryBg = '#2563eb'; PrimaryHover = '#1d4ed8'; PrimaryBorder = '#1d4ed8'; PrimaryFg = '#ffffff'
         DangerBg = '#fdecec'; DangerBorder = '#f0a6a6'; DangerFg = '#b91c1c'
@@ -1332,7 +2521,7 @@ if (-not $script:DarkTheme) { $script:Palette = $script:Themes['Light'] }
 function Get-HexColor([string]$hex) { return [System.Drawing.ColorTranslator]::FromHtml($hex) }
 function Get-ThemeColor([string]$Role) {
     if ($script:Palette.Contains($Role)) { return Get-HexColor ([string]$script:Palette[$Role]) }
-    return Get-HexColor '#e6edf3'
+    return Get-HexColor ([string]$script:Palette['Text'])
 }
 
 function Get-ShiftedColor([string]$Hex, [int]$Delta) {
@@ -1345,17 +2534,21 @@ function Get-ShiftedColor([string]$Hex, [int]$Delta) {
 
 function Apply-ButtonTheme {
     param($Btn, [string]$Style)
+    if (-not ($Btn -is [RoundButton])) { return }
     $p = $script:Palette
     $Btn.BorderThickness = 1
+    $Btn.DisabledBorderColor = Get-HexColor $p.DisabledBorderColor
+    $Btn.FocusColor = Get-HexColor $p.FocusColor
     switch ($Style) {
         'Primary' {
             $Btn.BackColor = Get-HexColor $p.PrimaryBg
             $Btn.ForeColor = Get-HexColor $p.PrimaryFg
             $Btn.HoverColor = Get-HexColor $p.PrimaryHover
-            $Btn.PressColor = Get-HexColor $p.AccentHover
+            $Btn.PressColor = Get-ShiftedColor $p.PrimaryBg -25
             $Btn.BorderColor = Get-HexColor $p.PrimaryBorder
             $Btn.DisabledFill = Get-HexColor $p.DisabledFill
             $Btn.DisabledText = Get-HexColor $p.DisabledText
+            $Btn.FocusColor = Get-HexColor $p.PrimaryFg
         }
         'Danger' {
             $Btn.BackColor = Get-HexColor $p.DangerBg
@@ -1380,7 +2573,7 @@ function Apply-ButtonTheme {
             }
             $Btn.BorderThickness = 0
             $Btn.DisabledFill = Get-HexColor $p.Sidebar
-            $Btn.DisabledText = Get-HexColor $p.CheckDisabledText
+            $Btn.DisabledText = Get-HexColor $p.DisabledText
         }
         default {
             $Btn.BackColor = Get-HexColor $p.ButtonBg
@@ -1434,7 +2627,15 @@ function New-CardPanel {
     $p.Size = New-Object System.Drawing.Size($W, $H)
     $p.BackColor = Get-ThemeColor $Role
     $p.Tag = "Panel:$Role"
-    if ($Radius -gt 0) { $p.Region = [MultiCleanDrawing]::RoundedRegion($W, $H, $Radius) }
+    if ($Radius -gt 0) {
+        $p.Region = [MultiCleanDrawing]::RoundedRegion($W, $H, $Radius)
+        $p.Add_Resize({
+            param($s, $e)
+            if ($s.Width -gt 0 -and $s.Height -gt 0) {
+                $s.Region = [MultiCleanDrawing]::RoundedRegion($s.Width, $s.Height, $Radius)
+            }
+        }.GetNewClosure())
+    }
     if ($null -eq $Parent) { $script:Form.Controls.Add($p) } else { $Parent.Controls.Add($p) }
     return $p
 }
@@ -1454,65 +2655,84 @@ function New-MeterBar {
 
 function Apply-ThemeToControl {
     param($Ctrl)
+    if ($null -eq $Ctrl) { return }
     $tag = $Ctrl.Tag
-    if ($tag -is [string]) {
-        if ($tag -like 'Panel:*') {
-            $role = $tag.Substring(6)
-            $Ctrl.BackColor = Get-ThemeColor $role
-        } elseif ($tag -like 'Label:*') {
-            $role = $tag.Substring(6)
-            $Ctrl.ForeColor = Get-ThemeColor $role
-            $Ctrl.BackColor = [System.Drawing.Color]::Transparent
-        } elseif ($tag -eq 'Check') {
-            $p = $script:Palette
-            $Ctrl.BackColor = Get-HexColor $p.Row
-            $Ctrl.ForeColor = Get-HexColor $p.Text
-            $Ctrl.TextColor = Get-HexColor $p.Text
-            $Ctrl.DisabledTextColor = Get-HexColor $p.CheckDisabledText
-            $Ctrl.BoxColor = Get-HexColor $p.CheckBg
-            $Ctrl.BoxBorderColor = Get-HexColor $p.CheckBorder
-            $Ctrl.HoverBoxBorderColor = Get-HexColor $p.CheckHover
-            $Ctrl.DisabledBoxColor = Get-HexColor $p.CheckDisabledBlock
-            $Ctrl.DisabledBoxBorderColor = Get-HexColor $p.CheckDisabledBorder
-            $Ctrl.CheckedColor = Get-HexColor $p.CheckedColor
-            $Ctrl.CheckColor = Get-HexColor $p.CheckColor
-            $Ctrl.Invalidate()
-        } elseif ($tag -eq 'Log') {
-            $Ctrl.BackColor = Get-HexColor $script:Palette.InputBg
-            $Ctrl.ForeColor = Get-HexColor $script:Palette.LogText
-            try {
-                $selStart = $Ctrl.SelectionStart; $selLen = $Ctrl.SelectionLength
-                $Ctrl.SelectAll(); $Ctrl.SelectionColor = Get-HexColor $script:Palette.LogText; $Ctrl.Select($selStart, $selLen)
-            } catch {}
-        } elseif ($tag -eq 'CardText') {
-            $Ctrl.BackColor = Get-HexColor $script:Palette.Card
-            $Ctrl.ForeColor = Get-HexColor $script:Palette.Text
-        } elseif ($tag -eq 'Gauge') {
-            $Ctrl.TrackColor = Get-HexColor $script:Palette.GaugeTrack
-            $Ctrl.TextColor = Get-HexColor $script:Palette.Text
-            $Ctrl.MutedColor = Get-HexColor $script:Palette.Muted
-            $Ctrl.GreenColor = Get-HexColor $script:Palette.Green
-            $Ctrl.YellowColor = Get-HexColor $script:Palette.Yellow
-            $Ctrl.RedColor = Get-HexColor $script:Palette.Red
-            $Ctrl.AccentColor = Get-HexColor $script:Palette.Accent
-            $Ctrl.Invalidate()
-        } elseif ($tag -eq 'Chart') {
-            $Ctrl.BgColor = Get-HexColor $script:Palette.Card
-            $Ctrl.GridColor = Get-HexColor $script:Palette.Border
-            $Ctrl.TextColor = Get-HexColor $script:Palette.Text
-            $Ctrl.MutedColor = Get-HexColor $script:Palette.Muted
-            $Ctrl.CpuColor = Get-HexColor $script:Palette.Blue
-            $Ctrl.RamColor = Get-HexColor $script:Palette.Green
-            $Ctrl.Invalidate()
+    try {
+        if ($tag -is [string]) {
+            if ($tag -like 'Panel:*') {
+                $role = $tag.Substring(6)
+                $Ctrl.BackColor = Get-ThemeColor $role
+            } elseif ($tag -like 'Label:*') {
+                $role = $tag.Substring(6)
+                $Ctrl.ForeColor = Get-ThemeColor $role
+                $Ctrl.BackColor = [System.Drawing.Color]::Transparent
+            } elseif ($tag -eq 'Check' -and $Ctrl -is [ThemedCheckBox]) {
+                $p = $script:Palette
+                $Ctrl.BackColor = Get-HexColor $p.Row
+                $Ctrl.ForeColor = Get-HexColor $p.Text
+                $Ctrl.TextColor = Get-HexColor $p.Text
+                $Ctrl.DisabledTextColor = Get-HexColor $p.CheckDisabledText
+                $Ctrl.BoxColor = Get-HexColor $p.CheckBg
+                $Ctrl.BoxBorderColor = Get-HexColor $p.CheckBorder
+                $Ctrl.HoverBoxBorderColor = Get-HexColor $p.CheckHover
+                $Ctrl.DisabledBoxColor = Get-HexColor $p.CheckDisabledBlock
+                $Ctrl.DisabledBoxBorderColor = Get-HexColor $p.CheckDisabledBorder
+                $Ctrl.CheckedColor = Get-HexColor $p.CheckedColor
+                $Ctrl.CheckColor = Get-HexColor $p.CheckColor
+                $Ctrl.FocusColor = Get-HexColor $p.Accent
+                $Ctrl.DisabledCheckFill = Get-HexColor $p.DisabledCheckFill
+                $Ctrl.DisabledCheckBorder = Get-HexColor $p.DisabledCheckBorder
+                $Ctrl.DisabledCheckColor = Get-HexColor $p.DisabledCheckColor
+                $Ctrl.Invalidate()
+            } elseif ($tag -eq 'Log') {
+                $Ctrl.BackColor = Get-HexColor $script:Palette.InputBg
+                $Ctrl.ForeColor = Get-HexColor $script:Palette.LogText
+            } elseif ($tag -eq 'CardText') {
+                $Ctrl.BackColor = Get-HexColor $script:Palette.Card
+                $Ctrl.ForeColor = Get-HexColor $script:Palette.Text
+            } elseif ($tag -eq 'Gauge' -and $Ctrl -is [ScoreGauge]) {
+                $p = $script:Palette
+                $Ctrl.TrackColor = Get-HexColor $p.GaugeTrack
+                $Ctrl.TextColor = Get-HexColor $p.Text
+                $Ctrl.MutedColor = Get-HexColor $p.Muted
+                $Ctrl.GreenColor = Get-HexColor $p.Green
+                $Ctrl.YellowColor = Get-HexColor $p.Yellow
+                $Ctrl.RedColor = Get-HexColor $p.Red
+                $Ctrl.AccentColor = Get-HexColor $p.Accent
+                if ($script:DarkTheme) {
+                    $Ctrl.AccentCaptionColor = Get-HexColor $p.Blue
+                    $Ctrl.RedCaptionColor = Get-ShiftedColor $p.Red 32
+                } else {
+                    $Ctrl.AccentCaptionColor = Get-HexColor $p.Accent
+                    $Ctrl.RedCaptionColor = Get-HexColor $p.Red
+                }
+                $Ctrl.BackColor = Get-HexColor $p.Card
+                $Ctrl.Invalidate()
+            } elseif ($tag -eq 'Chart' -and $Ctrl -is [SparkChart]) {
+                $p = $script:Palette
+                $Ctrl.BackColor = Get-HexColor $p.Card
+                $Ctrl.BgColor = Get-HexColor $p.Card
+                $Ctrl.GridColor = Get-HexColor $p.Border
+                $Ctrl.TextColor = Get-HexColor $p.Text
+                $Ctrl.MutedColor = Get-HexColor $p.Muted
+                $Ctrl.CpuColor = Get-HexColor $p.Blue
+                $Ctrl.RamColor = Get-HexColor $p.Green
+                $Ctrl.Invalidate()
+            }
+        } elseif ($tag -is [System.Collections.IDictionary]) {
+            if ($tag.Contains('Kind')) {
+                $kind = [string]$tag['Kind']
+                if ($kind -eq 'Btn' -and $Ctrl -is [RoundButton]) {
+                    Apply-ButtonTheme $Ctrl ([string]$tag['Style'])
+                } elseif ($kind -eq 'Meter' -and $Ctrl -is [MeterBar]) {
+                    $Ctrl.BackColor = Get-HexColor $script:Palette.Card
+                    $Ctrl.BarColor = Get-ThemeColor ([string]$tag['ColorKey'])
+                    $Ctrl.TrackColor = Get-HexColor $script:Palette.Border
+                    $Ctrl.Invalidate()
+                }
+            }
         }
-    } elseif ($tag -is [hashtable]) {
-        if ($tag.Kind -eq 'Btn') { Apply-ButtonTheme $Ctrl $tag.Style }
-        elseif ($tag.Kind -eq 'Meter') {
-            $Ctrl.BarColor = Get-ThemeColor $tag.ColorKey
-            $Ctrl.TrackColor = Get-HexColor $script:Palette.Border
-            $Ctrl.Invalidate()
-        }
-    }
+    } catch {}
     foreach ($child in @($Ctrl.Controls)) { Apply-ThemeToControl $child }
 }
 
@@ -1525,6 +2745,15 @@ function Apply-Theme {
     }
     if ($script:BtnTheme) {
         if ($script:DarkTheme) { $script:BtnTheme.Text = 'Светлая тема' } else { $script:BtnTheme.Text = 'Тёмная тема' }
+    }
+    if ($script:Badge) {
+        if ($script:IsAdmin) {
+            $script:Badge.ForeColor = Get-HexColor $script:Palette.Green
+            $script:Badge.Tag = 'Label:Green'
+        } else {
+            $script:Badge.ForeColor = Get-HexColor $script:Palette.Yellow
+            $script:Badge.Tag = 'Label:Yellow'
+        }
     }
 }
 
@@ -1553,6 +2782,9 @@ $script:StatValues = @{}
 $script:StatSubs = @{}
 $script:StatBars = @{}
 $script:LastHealth = $null
+$script:LastHealthAt = $null
+$script:LogEntries = @()
+$script:OverviewTimer = $null
 
 try {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -1643,7 +2875,7 @@ $script:PageDefs = @{
     overview = @{ Title = 'Обзор системы'; Subtitle = 'Оценка здоровья, железо, сеть и рекомендации' }
     cleanup = @{ Title = 'Очистка'; Subtitle = 'Безопасное удаление временных файлов и кэшей' }
     optimize = @{ Title = 'Оптимизация'; Subtitle = 'Игровой режим, план питания и освобождение памяти' }
-    history = @{ Title = 'История'; Subtitle = 'Результаты очисток, сохранённые на этом компьютере' }
+    history = @{ Title = 'История'; Subtitle = 'Результаты очисток, игрового режима и освобождения памяти' }
 }
 
 # ================= ОБЗОР =================
@@ -1754,6 +2986,7 @@ foreach ($def in $script:CleanupDefs) {
     $sz = New-Label -Text '…' -X 698 -Y 10 -W 216 -H 20 -Font $script:FontSection -Role $sizeRole -Align 'MiddleRight' -Parent $row
     $script:OptChecks[$def.Key] = $cb
     $script:OptSizes[$def.Key] = $sz
+    $cb.Add_CheckedChanged({ try { Update-CleanSummary } catch {} })
     $rowY += 44
 }
 
@@ -1783,7 +3016,7 @@ $optimize = New-PagePanel 'optimize'
 
 $cardGame = New-CardPanel -X 0 -Y 0 -W 958 -H 168 -Role 'Card' -Radius 14 -Parent $optimize
 $null = New-Label -Text 'Игровой режим' -X 18 -Y 14 -W 400 -H 22 -Font $script:FontSection -Role 'Text' -Parent $cardGame
-$null = New-Label -Text 'Временно переключает план питания на высокую производительность и освобождает оперативную память. Возврат — кнопкой «Обычный режим» или перезагрузкой.' -X 18 -Y 40 -W 920 -H 34 -Font $script:FontSmall -Role 'Muted' -Parent $cardGame
+$null = New-Label -Text 'Временно переключает план питания на высокую производительность и освобождает оперативную память. Возврат — кнопкой «Обычный режим» (перезагрузка план питания не сбрасывает).' -X 18 -Y 40 -W 920 -H 34 -Font $script:FontSmall -Role 'Muted' -Parent $cardGame
 $script:PowerPlanLabel = New-Label -Text 'Текущий план питания: …' -X 18 -Y 82 -W 760 -H 20 -Font $script:FontBase -Role 'Text' -Parent $cardGame
 $script:BtnGameOn = New-Button -Text 'Включить игровой режим' -X 18 -Y 112 -W 224 -H 40 -Style 'Primary' -Parent $cardGame
 $script:BtnGameOff = New-Button -Text 'Обычный режим' -X 254 -Y 112 -W 174 -H 40 -Style 'Secondary' -Parent $cardGame
@@ -1812,7 +3045,7 @@ $script:InfoBox.WordWrap = $true
 $script:InfoBox.ScrollBars = 'Vertical'
 $script:InfoBox.TabStop = $false
 $script:InfoBox.Text = @"
-• Анализ выполняется только для чтения и не меняет систему.
+• Анализ на вкладке «Обзор» выполняется только для чтения и не меняет систему.
 • Перед очисткой MultiClean спрашивает подтверждение и ведёт журнал действий.
 • Документы и личные файлы вне системных кэшей не затрагиваются.
 • Пункты с пометкой «нужны права администратора» доступны после перезапуска с правами.
@@ -1849,21 +3082,70 @@ Apply-Theme
 
 # ===== part5.ps1 =====
 
+function Get-LogColor {
+    param([string]$Kind)
+    try {
+        $keyMap = @{ ok = 'LogOk'; warn = 'LogWarn'; err = 'LogErr'; head = 'LogHead'; info = 'LogInfo' }
+        if ($script:Palette -and $keyMap.ContainsKey($Kind) -and $script:Palette.Contains([string]$keyMap[$Kind])) {
+            return Get-HexColor ([string]$script:Palette[$keyMap[$Kind]])
+        }
+    } catch {}
+    $isLight = $false
+    try { $isLight = -not $script:DarkTheme } catch {}
+    switch ($Kind) {
+        'ok'   { if ($isLight) { return [System.Drawing.Color]::FromArgb(21, 128, 61) } else { return [System.Drawing.Color]::FromArgb(110, 231, 183) } }
+        'warn' { if ($isLight) { return [System.Drawing.Color]::FromArgb(180, 83, 9) } else { return [System.Drawing.Color]::FromArgb(252, 211, 77) } }
+        'err'  { if ($isLight) { return [System.Drawing.Color]::FromArgb(185, 28, 28) } else { return [System.Drawing.Color]::FromArgb(248, 113, 113) } }
+        'head' { if ($isLight) { return [System.Drawing.Color]::FromArgb(29, 78, 216) } else { return [System.Drawing.Color]::FromArgb(125, 211, 252) } }
+        default {
+            if ($script:TxtLog) { return $script:TxtLog.ForeColor }
+            try { if ($script:Palette -and $script:Palette.Contains('LogText')) { return Get-HexColor ([string]$script:Palette.LogText) } } catch {}
+            return [System.Drawing.Color]::FromArgb(201, 209, 217)
+        }
+    }
+}
+
 function Write-Log {
     param([string]$Message, [string]$Kind = 'info')
     if (-not $script:TxtLog) { return }
-    $col = Get-HexColor $script:Palette.LogText
-    switch ($Kind) {
-        'ok'   { $col = [System.Drawing.Color]::FromArgb(110, 231, 183) }
-        'warn' { $col = [System.Drawing.Color]::FromArgb(252, 211, 77) }
-        'err'  { $col = [System.Drawing.Color]::FromArgb(248, 113, 113) }
-        'head' { $col = [System.Drawing.Color]::FromArgb(125, 211, 252) }
-    }
+    $line = ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $Message)
+    if ($null -eq $script:LogEntries) { $script:LogEntries = @() }
+    $script:LogEntries += [pscustomobject]@{ Text = $line; Kind = $Kind }
+    $col = Get-LogColor $Kind
     $script:TxtLog.SelectionStart = $script:TxtLog.TextLength
     $script:TxtLog.SelectionLength = 0
     $script:TxtLog.SelectionColor = $col
-    $script:TxtLog.AppendText(("[{0}] {1}`r`n" -f (Get-Date -Format 'HH:mm:ss'), $Message))
+    $script:TxtLog.AppendText($line + "`r`n")
     $script:TxtLog.ScrollToCaret()
+}
+
+function Render-Log {
+    if (-not $script:TxtLog) { return }
+    try {
+        $script:TxtLog.Clear()
+        foreach ($e in @($script:LogEntries)) {
+            if ($null -eq $e) { continue }
+            $col = Get-LogColor ([string]$e.Kind)
+            $script:TxtLog.SelectionStart = $script:TxtLog.TextLength
+            $script:TxtLog.SelectionLength = 0
+            $script:TxtLog.SelectionColor = $col
+            $script:TxtLog.AppendText(([string]$e.Text) + "`r`n")
+        }
+        $script:TxtLog.ScrollToCaret()
+    } catch {}
+}
+
+function Update-Badge {
+    try {
+        if ($script:IsAdmin) {
+            $script:Badge.Text = '● Администратор'
+            $script:Badge.ForeColor = Get-ThemeColor 'Green'
+            if ($script:BtnAdmin) { $script:BtnAdmin.Visible = $false }
+        } else {
+            $script:Badge.Text = '● Обычные права'
+            $script:Badge.ForeColor = Get-ThemeColor 'Yellow'
+        }
+    } catch {}
 }
 
 function Set-Page {
@@ -1881,19 +3163,27 @@ function Set-Page {
     $def = $script:PageDefs[$Key]
     $script:LblPageTitle.Text = $def.Title
     $script:LblPageSub.Text = $def.Subtitle
-    if ($Key -eq 'overview') { try { Update-Overview } catch {} }
+    if ($Key -eq 'overview') {
+        try {
+            if (-not $script:Busy) { $null = Refresh-HealthIfStale }
+            Update-Overview
+        } catch {}
+    }
     elseif ($Key -eq 'history') { try { Update-HistoryView } catch {} }
     elseif ($Key -eq 'optimize') { try { Update-GameView } catch {} }
 }
 
 function Refresh-HealthIfStale {
-    $now = Get-Date
-    if ($null -eq $script:LastHealth -or ($now - $script:LastHealthAt).TotalSeconds -gt 120) {
-        try {
-            $script:LastHealth = Get-HealthData
-            $script:LastHealthAt = $now
-        } catch {}
+    $stale = $true
+    if ($null -ne $script:LastHealth -and $null -ne $script:LastHealthAt) {
+        try { if (((Get-Date) - $script:LastHealthAt).TotalSeconds -le 120) { $stale = $false } } catch { $stale = $true }
     }
+    if (-not $stale) { return $false }
+    try {
+        $script:LastHealth = Get-HealthData
+        $script:LastHealthAt = Get-Date
+        return $true
+    } catch { return $false }
 }
 
 function Update-Overview {
@@ -1903,7 +3193,7 @@ function Update-Overview {
     if ($h.DiskTotal -gt 0) { $usedPct = [int][math]::Round(($h.DiskTotal - $h.DiskFree) / $h.DiskTotal * 100) }
     $script:StatValues['Disk'].Text = ('{0:N1} ГБ' -f ($h.DiskFree / 1GB))
     $script:StatSubs['Disk'].Text = ('свободно из {0:N0} ГБ • занято {1}%' -f ($h.DiskTotal / 1GB), $usedPct)
-    $script:StatBars['Disk'].Value = $h.DiskFreePct
+    $script:StatBars['Disk'].Value = $usedPct
 
     $script:StatValues['Ram'].Text = ('{0:N1} ГБ' -f $h.RamUsed)
     $script:StatSubs['Ram'].Text = ('используется из {0:N1} ГБ • {1}%' -f $h.RamTotal, $h.RamPct)
@@ -1911,7 +3201,7 @@ function Update-Overview {
 
     if ($null -ne $h.CpuLoad) { $script:StatValues['Cpu'].Text = "$($h.CpuLoad)%" } else { $script:StatValues['Cpu'].Text = '—' }
     $script:StatSubs['Cpu'].Text = 'текущая загрузка процессора'
-    if ($null -ne $h.CpuLoad) { $script:StatBars['Cpu'].Value = $h.CpuLoad }
+    if ($null -ne $h.CpuLoad) { $script:StatBars['Cpu'].Value = $h.CpuLoad } else { $script:StatBars['Cpu'].Value = 0 }
 
     $script:StatValues['Uptime'].Text = $h.UptimeText
     $script:StatSubs['Uptime'].Text = ('{0} • {1}' -f $h.OsName, $h.OsBuild)
@@ -1959,9 +3249,13 @@ function Update-CleanSummary {
     $selCount = 0
     foreach ($def in $script:CleanupDefs) {
         $cb = $script:OptChecks[$def.Key]
-        if ($cb -and $cb.Checked -and $cb.Enabled) { $selCount++ }
+        if (-not $cb -or -not $cb.Checked -or -not $cb.Enabled) { continue }
+        if ($def.Admin -and -not $script:IsAdmin) { continue }
+        $selCount++
+        if ($null -ne $script:LastSizes -and $script:LastSizes.ContainsKey($def.Key) -and $null -ne $script:LastSizes[$def.Key]) {
+            $total += [int64]$script:LastSizes[$def.Key]
+        }
     }
-    foreach ($k in $script:LastSizes.Keys) { if ($script:LastSizes[$k] -gt 0) { $total += [int64]$script:LastSizes[$k] } }
     $script:LblCleanSummary.Text = ('Отмечено категорий: {0}. Всего можно освободить: {1}. Ничего не удаляется без подтверждения.' -f $selCount, (Format-Bytes $total))
 }
 
@@ -1998,10 +3292,14 @@ function Update-HistoryView {
 function Update-GameView {
     try {
         $pp = Get-ActivePowerPlan
-        $name = $pp.Name
-        if (-not $name -or $name -eq 'Неизвестно') { $name = $pp.Guid }
+        $name = [string]$pp.Name
+        if (-not $name -or $name -eq 'Неизвестно') {
+            if ($pp.Guid) { $name = [string]$pp.Guid } else { $name = 'Неизвестно (не удалось определить)' }
+        }
         $script:PowerPlanLabel.Text = "Текущий план питания: $name"
-    } catch {}
+    } catch {
+        $script:PowerPlanLabel.Text = 'Текущий план питания: Неизвестно (не удалось определить)'
+    }
     Update-RamLabel
 }
 
@@ -2016,7 +3314,7 @@ function Show-ConfirmClean {
     foreach ($k in $Keys) {
         $def = $map[$k]
         $t = $def.Title
-        if ($def.Admin) { $t += ' (нужны права администратора)'; $adminNeeded = $true }
+        if ($def.Admin -and -not $script:IsAdmin) { $t += ' (нужны права администратора)'; $adminNeeded = $true }
         if ($def.Danger) { $t += ' (БЕЗВОЗВРАТНО)'; $hasDanger = $true }
         $titles += $t
         if ($script:LastSizes.ContainsKey($k)) { $est += [int64]$script:LastSizes[$k] }
@@ -2026,22 +3324,34 @@ function Show-ConfirmClean {
     if ($adminNeeded -and -not $script:IsAdmin) { $msg += "`r`n`r`nЧасть пунктов требует прав администратора — они будут пропущены." }
     if ($est -gt 0) { $msg += "`r`n`r`nОценка объёма: $(Format-Bytes $est)" }
     $msg += "`r`n`r`nПродолжить?"
-    $ans = [System.Windows.Forms.MessageBox]::Show($msg, 'MultiClean — подтверждение', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+    $ans = [System.Windows.Forms.MessageBox]::Show($script:Form, $msg, 'MultiClean — подтверждение', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
     return ($ans -eq [System.Windows.Forms.DialogResult]::Yes)
 }
 
 function Show-DoneClean {
     param([int64]$Freed, [int]$Ok, [int]$Fail)
-    [System.Windows.Forms.MessageBox]::Show("Очистка завершена.`r`n`r`nОсвобождено: $(Format-Bytes $Freed)`r`nУдалено объектов: $Ok`r`nПропущено (занято или нет прав): $Fail", 'MultiClean', 'OK', 'Information') | Out-Null
+    $msg = "Очистка завершена.`r`n`r`nОсвобождено: $(Format-Bytes $Freed)`r`nУдалено объектов: $Ok"
+    if ($Fail -gt 0) {
+        $msg += "`r`nПропущено: $Fail`r`n`r`nНекоторые файлы не удалось удалить: они защищены системой или используются ею. Перезагрузите компьютер и повторите очистку."
+    }
+    [System.Windows.Forms.MessageBox]::Show($script:Form, $msg, 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
 }
 
 function Set-ButtonsEnabled {
     param([bool]$Enabled)
-    $script:BtnScan.Enabled = $Enabled
-    $script:BtnClean.Enabled = $Enabled
-    $script:BtnOpenTemp.Enabled = $Enabled
+    foreach ($k in @($script:NavButtons.Keys)) {
+        try { $script:NavButtons[$k].Enabled = $Enabled } catch {}
+    }
+    if ($script:BtnScan) { try { $script:BtnScan.Enabled = $Enabled } catch {} }
+    if ($script:BtnClean) { try { $script:BtnClean.Enabled = $Enabled } catch {} }
+    if ($script:BtnOpenTemp) { try { $script:BtnOpenTemp.Enabled = $Enabled } catch {} }
     if ($script:BtnRefreshOverview) { $script:BtnRefreshOverview.Enabled = $Enabled }
     if ($script:BtnClearHistory) { $script:BtnClearHistory.Enabled = $Enabled }
+    if ($script:BtnGameOn) { try { $script:BtnGameOn.Enabled = $Enabled } catch {} }
+    if ($script:BtnGameOff) { try { $script:BtnGameOff.Enabled = $Enabled } catch {} }
+    if ($script:BtnRamTrim) { try { $script:BtnRamTrim.Enabled = $Enabled } catch {} }
+    if ($script:BtnAdmin) { try { $script:BtnAdmin.Enabled = $Enabled } catch {} }
+    if ($script:BtnTheme) { try { $script:BtnTheme.Enabled = $Enabled } catch {} }
 }
 
 function Run-Cleanup {
@@ -2052,7 +3362,7 @@ function Run-Cleanup {
         if ($cb -and $cb.Checked -and $cb.Enabled) { $chosen += $def.Key }
     }
     if ($chosen.Count -eq 0) {
-        [System.Windows.Forms.MessageBox]::Show('Отметьте хотя бы один пункт для очистки.', 'MultiClean', 'OK', 'Information') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($script:Form, 'Отметьте хотя бы один пункт для очистки.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
         return
     }
     if (-not (Show-ConfirmClean -Keys $chosen)) { return }
@@ -2068,40 +3378,53 @@ function Run-Cleanup {
     foreach ($k in $chosen) { $names += $map[$k].Title }
     Write-Log ('━━ Начало очистки: ' + ($names -join ', ')) 'head'
     try {
+        try {
+            foreach ($k in $chosen) {
+                $def = $map[$k]
+                $script:LblCleanStatus.Text = "Очищаю: $($def.Title)…"
+                [System.Windows.Forms.Application]::DoEvents()
+                try {
+                    $r = Clear-Category $def
+                    $totalOk += [int]$r.Ok; $totalFail += [int]$r.Fail; $totalFreed += [int64]$r.Bytes
+                    if ($r.Empty) { Write-Log "$($def.Title): уже пусто." 'info' }
+                    elseif ($r.Error) {
+                        $friendly = Get-FriendlyCleanError ([string]$r.Error)
+                        Write-Log ("{0}: удалено {1}, пропущено {2}, освобождено {3}. {4}" -f $def.Title, $r.Ok, $r.Fail, (Format-Bytes $r.Bytes), $friendly) 'warn'
+                    }
+                    else {
+                        $logKind = 'ok'
+                        if ([int]$r.Fail -gt 0 -and [int]$r.Ok -gt 0) { $logKind = 'warn' }
+                        elseif ([int]$r.Fail -gt 0 -and [int]$r.Ok -eq 0) { $logKind = 'err' }
+                        Write-Log ("{0}: удалено {1}, пропущено {2}, освобождено {3}." -f $def.Title, $r.Ok, $r.Fail, (Format-Bytes $r.Bytes)) $logKind
+                    }
+                } catch { Write-Log "$($def.Title): ошибка — $($_.Exception.Message)" 'err' }
+            }
+        } catch { Write-Log ('Очистка прервана: ' + $_.Exception.Message) 'err' }
+
         foreach ($k in $chosen) {
             $def = $map[$k]
-            $script:LblCleanStatus.Text = "Очищаю: $($def.Title)…"
-            [System.Windows.Forms.Application]::DoEvents()
             try {
-                $r = Clear-Category $def
-                $totalOk += [int]$r.Ok; $totalFail += [int]$r.Fail; $totalFreed += [int64]$r.Bytes
-                if ($r.Empty) { Write-Log "$($def.Title): уже пусто." 'info' }
-                elseif ($r.Error) { Write-Log "$($def.Title): ошибка — $($r.Error)" 'err' }
-                else { Write-Log "$($def.Title): удалено $($r.Ok), пропущено $($r.Fail), освобождено $(Format-Bytes $r.Bytes)." 'ok' }
-            } catch { Write-Log "$($def.Title): ошибка — $($_.Exception.Message)" 'err' }
+                $m = Measure-Category $def
+                $script:LastSizes[$k] = [int64]$m.Bytes
+                if ($def.Kind -eq 'recycle' -and $m.Count -eq 0) { $script:OptSizes[$k].Text = 'пусто' }
+                else { $script:OptSizes[$k].Text = Format-Bytes $m.Bytes }
+            } catch {}
+            [System.Windows.Forms.Application]::DoEvents()
         }
-    } catch { Write-Log ('Очистка прервана: ' + $_.Exception.Message) 'err' }
-
-    foreach ($k in $chosen) {
-        $def = $map[$k]
-        try {
-            $m = Measure-Category $def
-            $script:LastSizes[$k] = [int64]$m.Bytes
-            if ($def.Kind -eq 'recycle' -and $m.Count -eq 0) { $script:OptSizes[$k].Text = 'пусто' }
-            else { $script:OptSizes[$k].Text = Format-Bytes $m.Bytes }
-        } catch {}
-        [System.Windows.Forms.Application]::DoEvents()
+        Add-HistoryEntry -Action 'Очистка' -Freed $totalFreed -Ok $totalOk -Fail $totalFail -Details ($names -join ', ')
+        $summary = "Готово! Освобождено: $(Format-Bytes $totalFreed) (объектов: $totalOk, пропущено: $totalFail)"
+        Write-Log ('━━ ' + $summary) 'head'
+        $script:LblCleanStatus.Text = $summary
+        try { Update-CleanSizes; Update-HistoryView } catch {}
+        Show-DoneClean -Freed $totalFreed -Ok $totalOk -Fail $totalFail
+        $script:LastHealthAt = $null
+        $script:Form.BeginInvoke([Action]{
+            try { $null = Refresh-HealthIfStale; Update-Overview; Update-RamLabel } catch {}
+        }) | Out-Null
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
     }
-    Add-HistoryEntry -Action 'Очистка' -Freed $totalFreed -Ok $totalOk -Fail $totalFail -Details ($names -join ', ')
-    $summary = "Готово! Освобождено: $(Format-Bytes $totalFreed) (объектов: $totalOk, пропущено: $totalFail)"
-    Write-Log ('━━ ' + $summary) 'head'
-    $script:LblCleanStatus.Text = $summary
-    $script:Busy = $false
-    Set-ButtonsEnabled $true
-    try { Update-CleanSizes; Update-HistoryView } catch {}
-    Show-DoneClean -Freed $totalFreed -Ok $totalOk -Fail $totalFail
-    try { $script:LastHealth = Get-HealthData; $script:LastHealthAt = Get-Date } catch {}
-    try { Update-Overview } catch {}
 }
 
 function Invoke-Scan {
@@ -2111,64 +3434,125 @@ function Invoke-Scan {
     $script:LblCleanStatus.Text = 'Сканирую категории…'
     [System.Windows.Forms.Application]::DoEvents()
     try {
-        foreach ($def in $script:CleanupDefs) {
-            $script:OptSizes[$def.Key].Text = '…'
-        }
-        [System.Windows.Forms.Application]::DoEvents()
-        foreach ($def in $script:CleanupDefs) {
-            try {
-                $m = Measure-Category $def
-                $script:LastSizes[$def.Key] = [int64]$m.Bytes
-                $script:OptSizes[$def.Key].Text = Format-Bytes $m.Bytes
-            } catch { $script:LastSizes[$def.Key] = [int64]0 }
+        try {
+            foreach ($def in $script:CleanupDefs) {
+                $script:OptSizes[$def.Key].Text = '…'
+            }
             [System.Windows.Forms.Application]::DoEvents()
+            foreach ($def in $script:CleanupDefs) {
+                if ($def.Admin -and -not $script:IsAdmin) {
+                    $script:OptSizes[$def.Key].Text = 'нужны права администратора'
+                    if ($script:LastSizes.ContainsKey($def.Key)) { $script:LastSizes.Remove($def.Key) }
+                    [System.Windows.Forms.Application]::DoEvents()
+                    continue
+                }
+                try {
+                    $m = Measure-Category $def
+                    $script:LastSizes[$def.Key] = [int64]$m.Bytes
+                    $script:OptSizes[$def.Key].Text = Format-Bytes $m.Bytes
+                } catch {
+                    if ($script:LastSizes.ContainsKey($def.Key)) { $script:LastSizes.Remove($def.Key) }
+                    $script:OptSizes[$def.Key].Text = 'ошибка'
+                }
+                [System.Windows.Forms.Application]::DoEvents()
+            }
+            Write-Log 'Анализ обновлён.' 'ok'
+            $script:LblCleanStatus.Text = 'Готово. Отметьте нужные пункты и нажмите «Очистить выбранное».'
+            Update-CleanSizes
+        } catch {
+            Write-Log ('Ошибка сканирования: ' + $_.Exception.Message) 'err'
+            $script:LblCleanStatus.Text = 'Ошибка сканирования.'
         }
-        Write-Log 'Анализ обновлён.' 'ok'
-        $script:LblCleanStatus.Text = 'Готово. Отметьте нужные пункты и нажмите «Очистить выбранное».'
-        Update-CleanSizes
-    } catch {
-        Write-Log ('Ошибка сканирования: ' + $_.Exception.Message) 'err'
-        $script:LblCleanStatus.Text = 'Ошибка сканирования.'
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
     }
-    $script:Busy = $false
-    Set-ButtonsEnabled $true
 }
 
 function Invoke-GameMode {
-    $res = Set-PowerPlan -Guid $script:PowerPlanHigh
-    if (-not $res.Ok) {
-        $script:LblGameStatus.Text = 'Не удалось переключить план питания (нужны права администратора).'
-        return
+    if ($script:Busy) { return }
+    $script:Busy = $true
+    Set-ButtonsEnabled $false
+    $script:LblGameStatus.Text = 'Включаю игровой режим…'
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $res = Set-PowerPlan -Guid $script:PowerPlanHigh
+        if (-not $res.Ok) {
+            if (-not $script:IsAdmin) {
+                $script:LblGameStatus.Text = 'Не удалось переключить план питания (нужны права администратора).'
+            } else {
+                $script:LblGameStatus.Text = 'Не удалось переключить план питания: ' + $res.Message
+            }
+            Write-Log ('Игровой режим: ошибка переключения плана — ' + $res.Message) 'err'
+            return
+        }
+        $trim = Invoke-RamTrim
+        $script:LblGameStatus.Text = "Игровой режим включён. Освобождено $(Format-Bytes $trim.FreedBytes) RAM."
+        Update-GameView
+        Update-HistoryView
+        Write-Log ("Игровой режим: план «Высокая производительность», освобождено $(Format-Bytes $trim.FreedBytes) RAM.") 'ok'
+        Add-HistoryEntry -Action 'Игровой режим' -Freed $trim.FreedBytes -Ok 1 -Fail 0 -Details 'план питания + RAM'
+        $script:LastHealthAt = $null
+        $script:Form.BeginInvoke([Action]{
+            try { $null = Refresh-HealthIfStale; Update-Overview; Update-RamLabel } catch {}
+        }) | Out-Null
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
     }
-    $trim = Invoke-RamTrim
-    $script:LblGameStatus.Text = "Игровой режим включён. Освобождено $(Format-Bytes $trim.FreedBytes) RAM."
-    Update-GameView
-    Write-Log ("Игровой режим: план «Высокая производительность», освобождено $(Format-Bytes $trim.FreedBytes) RAM.") 'ok'
-    Add-HistoryEntry -Action 'Игровой режим' -Freed $trim.FreedBytes -Ok 1 -Fail 0 -Details 'план питания + RAM'
 }
 
 function Invoke-NormalMode {
-    $res = Set-PowerPlan -Guid $script:PowerPlanBalanced
-    if (-not $res.Ok) {
-        $script:LblGameStatus.Text = 'Не удалось вернуть сбалансированный план питания.'
-        return
+    if ($script:Busy) { return }
+    $script:Busy = $true
+    Set-ButtonsEnabled $false
+    $script:LblGameStatus.Text = 'Возвращаю обычный режим…'
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $res = Set-PowerPlan -Guid $script:PowerPlanBalanced
+        if (-not $res.Ok) {
+            if (-not $script:IsAdmin) { $script:LblGameStatus.Text = 'Не удалось вернуть сбалансированный план питания (нужны права администратора).' }
+            else { $script:LblGameStatus.Text = 'Не удалось вернуть сбалансированный план питания: ' + $res.Message }
+            Write-Log ('Обычный режим: ошибка — ' + $res.Message) 'err'
+            return
+        }
+        $script:LblGameStatus.Text = 'Обычный режим: сбалансированный план питания.'
+        Update-GameView
+        Update-HistoryView
+        Write-Log 'План питания возвращён на «Сбалансированную».' 'ok'
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
     }
-    $script:LblGameStatus.Text = 'Обычный режим: сбалансированный план питания.'
-    Update-GameView
-    Write-Log 'План питания возвращён на «Сбалансированную».' 'ok'
 }
 
 function Invoke-RamFree {
-    $trim = Invoke-RamTrim
-    $script:LblRamStatus.Text = ("Освобождено {0} RAM, затронуто процессов: {1}." -f (Format-Bytes $trim.FreedBytes), $trim.Trimmed)
-    Update-RamLabel
-    Write-Log ("Освобождение RAM: {0}, процессов: {1}." -f (Format-Bytes $trim.FreedBytes), $trim.Trimmed) 'ok'
-    Add-HistoryEntry -Action 'Освобождение RAM' -Freed $trim.FreedBytes -Ok $trim.Trimmed -Fail 0 -Details 'EmptyWorkingSet'
+    if ($script:Busy) { return }
+    $script:Busy = $true
+    Set-ButtonsEnabled $false
+    $script:LblRamStatus.Text = 'Освобождаю память…'
+    [System.Windows.Forms.Application]::DoEvents()
+    try {
+        $trim = Invoke-RamTrim
+        $script:LblRamStatus.Text = ("Освобождено {0} RAM, затронуто процессов: {1}." -f (Format-Bytes $trim.FreedBytes), $trim.Trimmed)
+        Update-RamLabel
+        Update-HistoryView
+        Write-Log ("Освобождение RAM: {0}, процессов: {1}." -f (Format-Bytes $trim.FreedBytes), $trim.Trimmed) 'ok'
+        Add-HistoryEntry -Action 'Освобождение RAM' -Freed $trim.FreedBytes -Ok $trim.Trimmed -Fail 0 -Details 'EmptyWorkingSet'
+        $script:LastHealthAt = $null
+        $script:Form.BeginInvoke([Action]{
+            try { $null = Refresh-HealthIfStale; Update-Overview; Update-RamLabel } catch {}
+        }) | Out-Null
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
+    }
 }
 
 function Start-OverviewTimer {
+    if ($script:OverviewTimer) { return }
     $script:OverviewTimer = New-Object System.Windows.Forms.Timer
-    $script:OverviewTimer.Interval = 2000
+    $script:OverviewTimer.Interval = 1000
     $script:OverviewTimer.Add_Tick({
         if ($script:Busy) { return }
         try {
@@ -2189,88 +3573,180 @@ function Start-OverviewTimer {
 }
 
 $script:BtnAdmin.Add_Click({
+    if ($script:Busy) { return }
+    $launcher = [string]$env:MULTICLEAN_LAUNCHER
+    $useLauncher = ($launcher -ne '' -and (Test-Path -LiteralPath $launcher))
+    if (-not $useLauncher -and -not $script:ScriptPath) {
+        try { if ($MyInvocation.MyCommand -and $MyInvocation.MyCommand.Path) { $script:ScriptPath = $MyInvocation.MyCommand.Path } } catch {}
+    }
+    if (-not $useLauncher -and -not $script:ScriptPath) {
+        [System.Windows.Forms.MessageBox]::Show($script:Form, 'Не удалось определить путь для перезапуска.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        return
+    }
     try {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',"`"$($script:ScriptPath)`"" -Verb RunAs -ErrorAction Stop | Out-Null
+        if ($useLauncher) {
+            Start-Process -FilePath $launcher -Verb RunAs -ErrorAction Stop | Out-Null
+        } else {
+            $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+            if (-not (Test-Path -LiteralPath $psExe)) { $psExe = 'powershell.exe' }
+            Start-Process -FilePath $psExe -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File',"`"$($script:ScriptPath)`"" -Verb RunAs -ErrorAction Stop | Out-Null
+        }
         $script:Form.Close()
     } catch {
-        [System.Windows.Forms.MessageBox]::Show("Запуск от администратора отменён или не удался.", 'MultiClean', 'OK', 'Information') | Out-Null
+        [System.Windows.Forms.MessageBox]::Show($script:Form, 'Запуск от администратора отменён или не удался.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
     }
 })
 
-$script:NavButtons['overview'].Add_Click({ Set-Page 'overview' })
-$script:NavButtons['cleanup'].Add_Click({ Set-Page 'cleanup' })
-$script:NavButtons['optimize'].Add_Click({ Set-Page 'optimize' })
-$script:NavButtons['history'].Add_Click({ Set-Page 'history' })
+$script:NavButtons['overview'].Add_Click({ if (-not $script:Busy) { Set-Page 'overview' } })
+$script:NavButtons['cleanup'].Add_Click({ if (-not $script:Busy) { Set-Page 'cleanup' } })
+$script:NavButtons['optimize'].Add_Click({ if (-not $script:Busy) { Set-Page 'optimize' } })
+$script:NavButtons['history'].Add_Click({ if (-not $script:Busy) { Set-Page 'history' } })
 
 $script:BtnTheme.Add_Click({
+    if ($script:Busy) { return }
     $script:DarkTheme = -not $script:DarkTheme
     Save-Settings
     Apply-Theme
+    Update-Badge
+    Render-Log
     try { Update-Overview } catch {}
 })
 
 $script:BtnRefreshOverview.Add_Click({
     if ($script:Busy) { return }
     $script:Busy = $true
+    Set-ButtonsEnabled $false
     $script:LblOverviewUpdated.Text = 'Идёт анализ…'
     [System.Windows.Forms.Application]::DoEvents()
     try {
         $script:LastHealth = Get-HealthData
         $script:LastHealthAt = Get-Date
         Update-Overview
-    } catch { }
-    $script:Busy = $false
-    try { Update-Overview } catch {}
+    } catch { Write-Log ('Ошибка анализа: ' + $_.Exception.Message) 'err' }
+    finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
+    }
 })
 
-$script:BtnScan.Add_Click({ Invoke-Scan })
-$script:BtnClean.Add_Click({ Run-Cleanup })
-$script:BtnOpenTemp.Add_Click({ try { Start-Process 'explorer.exe' -ArgumentList $env:TEMP } catch {} })
-$script:BtnGameOn.Add_Click({ Invoke-GameMode })
-$script:BtnGameOff.Add_Click({ Invoke-NormalMode })
-$script:BtnRamTrim.Add_Click({ Invoke-RamFree })
+$script:BtnScan.Add_Click({ if (-not $script:Busy) { Invoke-Scan } })
+$script:BtnClean.Add_Click({ if (-not $script:Busy) { Run-Cleanup } })
+$script:BtnOpenTemp.Add_Click({
+    if ($script:Busy) { return }
+    try { Start-Process 'explorer.exe' -ArgumentList "`"$env:TEMP`"" } catch {}
+})
+$script:BtnGameOn.Add_Click({ if (-not $script:Busy) { Invoke-GameMode } })
+$script:BtnGameOff.Add_Click({ if (-not $script:Busy) { Invoke-NormalMode } })
+$script:BtnRamTrim.Add_Click({ if (-not $script:Busy) { Invoke-RamFree } })
 $script:BtnClearHistory.Add_Click({
     if ($script:Busy) { return }
-    try { Clear-HistoryFile; Update-HistoryView } catch {}
+    $ans = [System.Windows.Forms.MessageBox]::Show($script:Form, 'Удалить историю очисток? Это действие необратимо.', 'MultiClean — подтверждение', [System.Windows.Forms.MessageBoxButtons]::YesNo, [System.Windows.Forms.MessageBoxIcon]::Warning, [System.Windows.Forms.MessageBoxDefaultButton]::Button2)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $script:Busy = $true
+    Set-ButtonsEnabled $false
+    try {
+        Clear-HistoryFile
+        $stillExists = $false
+        try { if ($script:HistoryPath) { $stillExists = Test-Path -LiteralPath $script:HistoryPath } } catch {}
+        if ($stillExists) {
+            Write-Log 'Не удалось удалить файл истории — он занят или защищён.' 'err'
+            [System.Windows.Forms.MessageBox]::Show($script:Form, 'Не удалось удалить историю: файл занят или защищён.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        } else {
+            Write-Log 'История очисток удалена.' 'ok'
+        }
+        Update-HistoryView
+    } catch {
+        Write-Log ('Не удалось очистить историю: ' + $_.Exception.Message) 'err'
+        [System.Windows.Forms.MessageBox]::Show($script:Form, 'Не удалось очистить историю.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    } finally {
+        $script:Busy = $false
+        Set-ButtonsEnabled $true
+    }
 })
 
 $script:Form.Add_FormClosing({
     param($s, $e)
-    if ($script:Busy) { $e.Cancel = $true; return }
-    try { if ($script:OverviewTimer) { $script:OverviewTimer.Stop() } } catch {}
+    if ($script:Busy) {
+        $e.Cancel = $true
+        try { $script:LblCleanStatus.Text = 'Идёт операция, пожалуйста подождите…' } catch {}
+        try { $script:Form.Activate() } catch {}
+        [System.Windows.Forms.MessageBox]::Show($script:Form, 'Идёт операция. Дождитесь её завершения, затем закройте окно.', 'MultiClean', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        return
+    }
+    try { if ($script:OverviewTimer) { $script:OverviewTimer.Stop(); $script:OverviewTimer.Dispose(); $script:OverviewTimer = $null } } catch {}
 })
 
 $script:Form.Add_Shown({
     try { $script:Form.WindowState = 'Normal'; $script:Form.BringToFront(); $script:Form.Activate() } catch {}
+    Update-Badge
     if ($script:IsAdmin) {
-        $script:Badge.Text = '● Администратор'
-        $script:Badge.ForeColor = Get-ThemeColor 'Green'
-        $script:BtnAdmin.Visible = $false
         Write-Log 'Запущено с правами администратора — доступны все пункты очистки.' 'ok'
     } else {
-        $script:Badge.Text = '● Обычные права'
-        $script:Badge.ForeColor = Get-ThemeColor 'Yellow'
         Write-Log 'Запущено от имени пользователя. Пункты с пометкой «нужен администратор» отключены — нажмите кнопку вверху, чтобы перезапустить MultiClean с правами.' 'warn'
     }
     Write-Log 'Ничего не удаляется без вашего подтверждения.' 'info'
-    $script:LastHealthAt = Get-Date
+
+    $drive = Get-DriveStats
+    $mem = Get-MemoryInfo
+    $up = Get-UptimeInfo
+    $os = Get-OsInfo
+    $cpuQuick = $null
+    try { $c = [MultiCleanNative]::GetCpuLoad(); if ($c -ge 0) { $cpuQuick = [int][math]::Round($c) } } catch {}
+    $quickFreePct = 0
+    if ($drive.Total -gt 0) { $quickFreePct = [int][math]::Round($drive.Free / $drive.Total * 100) }
+    $quickUsedPct = 100 - $quickFreePct
+
+    $quick = [pscustomobject]@{
+        Score = 0; Status = 'Анализ…'; Recommendations = @('Анализ системы выполняется…')
+        DiskTotal = $drive.Total; DiskFree = $drive.Free; DiskFreePct = $quickFreePct
+        DiskModel = ''; DiskMedia = ''
+        RamTotal = $mem.Total; RamUsed = $mem.Used; RamPct = $mem.Pct
+        CpuName = ''; CpuCores = 0; CpuThreads = 0; CpuSpeedMhz = 0; CpuLoad = $cpuQuick
+        GpuNames = ''; OsName = $os.Name; OsBuild = $os.Build; LastUpdate = ''
+        UptimeSeconds = $up.Seconds; UptimeText = $up.Text; UptimeDays = $up.Days
+        Defender = $null; Firewall = $null; PendingReboot = $false; WindowsOld = $false
+        Network = ''; TopProcesses = @()
+    }
+    $script:LastHealth = $quick
+    $script:LastHealthAt = $null
     try {
-        $script:LastHealth = Get-HealthData
-        $script:LastHealthAt = Get-Date
-        Update-Overview
+        $script:StatValues['Disk'].Text = ('{0:N1} ГБ' -f ($drive.Free / 1GB))
+        $script:StatSubs['Disk'].Text = ('свободно из {0:N0} ГБ • занято {1}%' -f ($drive.Total / 1GB), $quickUsedPct)
+        $script:StatBars['Disk'].Value = $quickUsedPct
+        $script:StatValues['Ram'].Text = ('{0:N1} ГБ' -f $mem.Used)
+        $script:StatSubs['Ram'].Text = ('используется из {0:N1} ГБ • {1}%' -f $mem.Total, $mem.Pct)
+        $script:StatBars['Ram'].Value = $mem.Pct
+        if ($null -ne $cpuQuick) { $script:StatValues['Cpu'].Text = "$cpuQuick%"; $script:StatBars['Cpu'].Value = $cpuQuick }
+        else { $script:StatValues['Cpu'].Text = '—'; $script:StatBars['Cpu'].Value = 0 }
+        $script:StatSubs['Cpu'].Text = 'текущая загрузка процессора'
+        $script:StatValues['Uptime'].Text = $up.Text
+        $script:StatSubs['Uptime'].Text = ('{0} • {1}' -f $os.Name, $os.Build)
+        $script:Gauge.Value = 0
+        $script:Gauge.Caption = 'Анализ…'
+        $script:DetailsBox.Text = 'Анализ системы выполняется…'
+        $script:RecsBox.Text = 'Анализ системы выполняется…'
+        $script:LblOverviewUpdated.Text = 'Идёт анализ…'
         Update-GameView
         Update-HistoryView
-    } catch { Write-Log ('Ошибка анализа: ' + $_.Exception.Message) 'err' }
+    } catch {}
+
     $script:Form.BeginInvoke([Action]{
         try {
+            try {
+                $script:LastHealth = Get-HealthData
+            } catch { Write-Log ('Ошибка анализа: ' + $_.Exception.Message) 'err' }
+            $script:LastHealthAt = Get-Date
+            try { Update-Overview } catch {}
             Set-Page 'overview'
             Start-OverviewTimer
             try {
                 $m = Get-MemoryInfo
-                $script:Chart.AddSample([double]$hLoad, [double]$m.Pct)
+                $cpu0 = $null
+                if ($script:LastHealth -and $null -ne $script:LastHealth.CpuLoad) { $cpu0 = [double]$script:LastHealth.CpuLoad }
+                if ($null -ne $cpu0) { $script:Chart.AddSample($cpu0, [double]$m.Pct) }
             } catch {}
             Invoke-Scan
-        } catch {}
+        } catch { Write-Log ('Ошибка первичной загрузки: ' + $_.Exception.Message) 'err' }
     }) | Out-Null
 })
 

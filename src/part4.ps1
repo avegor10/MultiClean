@@ -1,4 +1,4 @@
-$script:ScriptPath = $PSCommandPath
+﻿$script:ScriptPath = $PSCommandPath
 $script:Busy = $false
 $script:Pages = @{}
 $script:NavButtons = @{}
@@ -10,6 +10,9 @@ $script:StatValues = @{}
 $script:StatSubs = @{}
 $script:StatBars = @{}
 $script:LastHealth = $null
+$script:LastHealthAt = $null
+$script:LogEntries = @()
+$script:OverviewTimer = $null
 
 try {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -100,7 +103,7 @@ $script:PageDefs = @{
     overview = @{ Title = 'Обзор системы'; Subtitle = 'Оценка здоровья, железо, сеть и рекомендации' }
     cleanup = @{ Title = 'Очистка'; Subtitle = 'Безопасное удаление временных файлов и кэшей' }
     optimize = @{ Title = 'Оптимизация'; Subtitle = 'Игровой режим, план питания и освобождение памяти' }
-    history = @{ Title = 'История'; Subtitle = 'Результаты очисток, сохранённые на этом компьютере' }
+    history = @{ Title = 'История'; Subtitle = 'Результаты очисток, игрового режима и освобождения памяти' }
 }
 
 # ================= ОБЗОР =================
@@ -211,6 +214,7 @@ foreach ($def in $script:CleanupDefs) {
     $sz = New-Label -Text '…' -X 698 -Y 10 -W 216 -H 20 -Font $script:FontSection -Role $sizeRole -Align 'MiddleRight' -Parent $row
     $script:OptChecks[$def.Key] = $cb
     $script:OptSizes[$def.Key] = $sz
+    $cb.Add_CheckedChanged({ try { Update-CleanSummary } catch {} })
     $rowY += 44
 }
 
@@ -240,7 +244,7 @@ $optimize = New-PagePanel 'optimize'
 
 $cardGame = New-CardPanel -X 0 -Y 0 -W 958 -H 168 -Role 'Card' -Radius 14 -Parent $optimize
 $null = New-Label -Text 'Игровой режим' -X 18 -Y 14 -W 400 -H 22 -Font $script:FontSection -Role 'Text' -Parent $cardGame
-$null = New-Label -Text 'Временно переключает план питания на высокую производительность и освобождает оперативную память. Возврат — кнопкой «Обычный режим» или перезагрузкой.' -X 18 -Y 40 -W 920 -H 34 -Font $script:FontSmall -Role 'Muted' -Parent $cardGame
+$null = New-Label -Text 'Временно переключает план питания на высокую производительность и освобождает оперативную память. Возврат — кнопкой «Обычный режим» (перезагрузка план питания не сбрасывает).' -X 18 -Y 40 -W 920 -H 34 -Font $script:FontSmall -Role 'Muted' -Parent $cardGame
 $script:PowerPlanLabel = New-Label -Text 'Текущий план питания: …' -X 18 -Y 82 -W 760 -H 20 -Font $script:FontBase -Role 'Text' -Parent $cardGame
 $script:BtnGameOn = New-Button -Text 'Включить игровой режим' -X 18 -Y 112 -W 224 -H 40 -Style 'Primary' -Parent $cardGame
 $script:BtnGameOff = New-Button -Text 'Обычный режим' -X 254 -Y 112 -W 174 -H 40 -Style 'Secondary' -Parent $cardGame
@@ -269,7 +273,7 @@ $script:InfoBox.WordWrap = $true
 $script:InfoBox.ScrollBars = 'Vertical'
 $script:InfoBox.TabStop = $false
 $script:InfoBox.Text = @"
-• Анализ выполняется только для чтения и не меняет систему.
+• Анализ на вкладке «Обзор» выполняется только для чтения и не меняет систему.
 • Перед очисткой MultiClean спрашивает подтверждение и ведёт журнал действий.
 • Документы и личные файлы вне системных кэшей не затрагиваются.
 • Пункты с пометкой «нужны права администратора» доступны после перезапуска с правами.

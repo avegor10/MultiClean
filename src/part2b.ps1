@@ -1,4 +1,4 @@
-if ($SelfTest) {
+﻿if ($SelfTest) {
     $h = Get-HealthData
     Write-Output ("Health: score=" + $h.Score + " status=" + $h.Status)
     Write-Output ("OS=" + $h.OsName + " build=" + $h.OsBuild + " | CPU=" + $h.CpuName + " (" + $h.CpuCores + "c/" + $h.CpuThreads + "t) load=" + $h.CpuLoad + "% | RAM=" + $h.RamUsed + "/" + $h.RamTotal + " GB (" + $h.RamPct + "%)")
