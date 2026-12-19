@@ -1,10 +1,10 @@
-
 if (-not ('MultiCleanDrawing' -as [type])) {
     $refs = @([System.Drawing.Drawing2D.GraphicsPath].Assembly.Location, [System.Windows.Forms.Form].Assembly.Location)
     if ($refs[0] -eq '') { $refs[0] = 'System.Drawing' }
     if ($refs[1] -eq '') { $refs[1] = 'System.Windows.Forms' }
     Add-Type -TypeDefinition @'
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Windows.Forms;
@@ -29,6 +29,14 @@ public static class MultiCleanDrawing
         path.CloseFigure();
         return path;
     }
+
+    public static Region RoundedRegion(int width, int height, int radius)
+    {
+        using (GraphicsPath p = RoundedRect(new Rectangle(0, 0, width, height), radius))
+        {
+            return new Region(p);
+        }
+    }
 }
 
 public class RoundButton : Button
@@ -43,6 +51,8 @@ public class RoundButton : Button
     public Color DisabledText { get; set; }
     public Color BorderColor { get; set; }
     public int BorderThickness { get; set; }
+    public ContentAlignment CaptionAlign { get; set; }
+    public bool Active { get; set; }
 
     public RoundButton()
     {
@@ -56,6 +66,7 @@ public class RoundButton : Button
         DisabledFill = Color.Empty;
         DisabledText = Color.Empty;
         BorderColor = Color.Empty;
+        CaptionAlign = ContentAlignment.MiddleCenter;
         Cursor = Cursors.Hand;
     }
 
@@ -102,9 +113,24 @@ public class RoundButton : Button
         }
 
         Color fg = Enabled ? ForeColor : (!DisabledText.IsEmpty ? DisabledText : ForeColor);
-        Rectangle textRect = new Rectangle(10, 0, Math.Max(1, Width - 20), Height);
-        TextRenderer.DrawText(g, Text, Font, textRect, fg,
-            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        Rectangle textRect;
+        TextFormatFlags flags = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine;
+        if (CaptionAlign == ContentAlignment.MiddleLeft)
+        {
+            flags |= TextFormatFlags.Left;
+            textRect = new Rectangle(14, 0, Math.Max(1, Width - 28), Height);
+        }
+        else if (CaptionAlign == ContentAlignment.MiddleRight)
+        {
+            flags |= TextFormatFlags.Right;
+            textRect = new Rectangle(10, 0, Math.Max(1, Width - 20), Height);
+        }
+        else
+        {
+            flags |= TextFormatFlags.HorizontalCenter;
+            textRect = new Rectangle(8, 0, Math.Max(1, Width - 16), Height);
+        }
+        TextRenderer.DrawText(g, Text, Font, textRect, fg, flags);
     }
 }
 
@@ -159,25 +185,8 @@ public class ThemedCheckBox : CheckBox
         Rectangle boxRect = new Rectangle(bx, by, box, box);
         bool on = Checked;
 
-        Color fill;
-        if (on)
-        {
-            fill = Enabled ? CheckedColor : Color.FromArgb(76, 112, 140);
-        }
-        else
-        {
-            fill = Enabled ? BoxColor : DisabledBoxColor;
-        }
-
-        Color border;
-        if (on)
-        {
-            border = Enabled ? CheckedColor : Color.FromArgb(120, 154, 188);
-        }
-        else
-        {
-            border = !Enabled ? DisabledBoxBorderColor : (_hover ? HoverBoxBorderColor : BoxBorderColor);
-        }
+        Color fill = on ? (Enabled ? CheckedColor : Color.FromArgb(76, 112, 140)) : (Enabled ? BoxColor : DisabledBoxColor);
+        Color border = on ? (Enabled ? CheckedColor : Color.FromArgb(120, 154, 188)) : (!Enabled ? DisabledBoxBorderColor : (_hover ? HoverBoxBorderColor : BoxBorderColor));
 
         using (GraphicsPath path = MultiCleanDrawing.RoundedRect(boxRect, 5))
         {
@@ -218,139 +227,527 @@ public class ThemedCheckBox : CheckBox
         }
     }
 }
+
+public class MeterBar : Control
+{
+    private double _value = 0;
+
+    public double Value
+    {
+        get { return _value; }
+        set { _value = Math.Max(0, Math.Min(100, value)); Invalidate(); }
+    }
+    public Color BarColor { get; set; }
+    public Color TrackColor { get; set; }
+
+    public MeterBar()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BarColor = Color.DodgerBlue;
+        TrackColor = Color.Gray;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        Color parentBg = Parent != null ? Parent.BackColor : BackColor;
+        g.Clear(parentBg);
+        int h = 8;
+        int y = (Height - h) / 2;
+        int w = Math.Max(1, Width - 1);
+        Rectangle track = new Rectangle(0, y, w, h);
+        using (GraphicsPath tp = MultiCleanDrawing.RoundedRect(track, 4))
+        using (SolidBrush tb = new SolidBrush(TrackColor))
+        {
+            g.FillPath(tb, tp);
+        }
+        double pct = _value / 100.0;
+        int fw = (int)Math.Round(w * pct);
+        if (fw < 2 && _value > 0) fw = 2;
+        if (fw > w) fw = w;
+        if (fw > 0)
+        {
+            Rectangle fill = new Rectangle(0, y, fw, h);
+            using (GraphicsPath fp = MultiCleanDrawing.RoundedRect(fill, 4))
+            using (SolidBrush fb = new SolidBrush(BarColor))
+            {
+                g.FillPath(fb, fp);
+            }
+        }
+    }
+}
+
+public class ScoreGauge : Control
+{
+    private int _value = 0;
+    private string _caption = "";
+
+    public int Value
+    {
+        get { return _value; }
+        set { _value = Math.Max(0, Math.Min(100, value)); Invalidate(); }
+    }
+    public string Caption
+    {
+        get { return _caption; }
+        set { _caption = value ?? ""; Invalidate(); }
+    }
+    public Color TrackColor { get; set; }
+    public Color TextColor { get; set; }
+    public Color MutedColor { get; set; }
+    public Color GreenColor { get; set; }
+    public Color YellowColor { get; set; }
+    public Color RedColor { get; set; }
+    public Color AccentColor { get; set; }
+
+    public ScoreGauge()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        TrackColor = Color.DarkSlateGray;
+        TextColor = Color.White;
+        MutedColor = Color.Gray;
+        GreenColor = Color.LimeGreen;
+        YellowColor = Color.Goldenrod;
+        RedColor = Color.IndianRed;
+        AccentColor = Color.DodgerBlue;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        Color parentBg = Parent != null ? Parent.BackColor : BackColor;
+        g.Clear(parentBg);
+
+        int w = Width;
+        int size = Math.Min(w - 44, Height - 50);
+        if (size < 64) size = 64;
+        int cx = w / 2;
+        int rectY = 22;
+        Rectangle arcRect = new Rectangle(cx - size / 2, rectY, size, size) ;
+        arcRect = new Rectangle(cx - size / 2, rectY, size, size);
+        using (Pen trackPen = new Pen(TrackColor, 11f))
+        {
+            trackPen.StartCap = LineCap.Round;
+            trackPen.EndCap = LineCap.Round;
+            g.DrawArc(trackPen, arcRect, 150f, 240f);
+        }
+        Color col = Value >= 85 ? GreenColor : (Value >= 70 ? AccentColor : (Value >= 50 ? YellowColor : RedColor));
+        float sweep = 240f * (float)Value / 100f;
+        if (sweep > 0.5f)
+        {
+            using (Pen p = new Pen(col, 11f))
+            {
+                p.StartCap = LineCap.Round;
+                p.EndCap = LineCap.Round;
+                g.DrawArc(p, arcRect, 150f, sweep);
+            }
+        }
+        using (Font fVal = new Font("Segoe UI", 24, FontStyle.Bold))
+        using (SolidBrush brVal = new SolidBrush(TextColor))
+        using (StringFormat sf = new StringFormat())
+        {
+            sf.Alignment = StringAlignment.Center;
+            sf.LineAlignment = StringAlignment.Center;
+            Rectangle valRect = new Rectangle(0, rectY + size / 2 - 26, w, 52);
+            g.DrawString(Value.ToString(), fVal, brVal, valRect, sf);
+        }
+        if (!string.IsNullOrEmpty(Caption))
+        {
+            using (Font fCap = new Font("Segoe UI Semibold", 10, FontStyle.Bold))
+            using (SolidBrush brCap = new SolidBrush(col))
+            using (StringFormat sf2 = new StringFormat())
+            {
+                sf2.Alignment = StringAlignment.Center;
+                sf2.LineAlignment = StringAlignment.Center;
+                Rectangle capRect = new Rectangle(0, rectY + size - 8, w, 26);
+                g.DrawString(Caption, fCap, brCap, capRect, sf2);
+            }
+        }
+    }
+}
+
+public class SparkChart : Control
+{
+    private List<double> _cpu = new List<double>();
+    private List<double> _ram = new List<double>();
+    private const int MaxSamples = 60;
+
+    public Color BgColor { get; set; }
+    public Color GridColor { get; set; }
+    public Color TextColor { get; set; }
+    public Color MutedColor { get; set; }
+    public Color CpuColor { get; set; }
+    public Color RamColor { get; set; }
+
+    public SparkChart()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BgColor = Color.FromArgb(27, 36, 51);
+        GridColor = Color.FromArgb(43, 55, 74);
+        TextColor = Color.White;
+        MutedColor = Color.Gray;
+        CpuColor = Color.DodgerBlue;
+        RamColor = Color.LimeGreen;
+    }
+
+    public void AddSample(double cpu, double ram)
+    {
+        if (double.IsNaN(cpu) || cpu < 0) cpu = 0;
+        if (cpu > 100) cpu = 100;
+        if (double.IsNaN(ram) || ram < 0) ram = 0;
+        if (ram > 100) ram = 100;
+        _cpu.Add(cpu);
+        _ram.Add(ram);
+        while (_cpu.Count > MaxSamples) _cpu.RemoveAt(0);
+        while (_ram.Count > MaxSamples) _ram.RemoveAt(0);
+        Invalidate();
+    }
+
+    public void ClearSamples()
+    {
+        _cpu.Clear();
+        _ram.Clear();
+        Invalidate();
+    }
+
+    private void DrawSeries(Graphics g, List<double> data, Color color, Rectangle plot)
+    {
+        if (data.Count == 0) return;
+        PointF[] pts = new PointF[data.Count];
+        int offset = MaxSamples - data.Count;
+        for (int i = 0; i < data.Count; i++)
+        {
+            float x = plot.Left + (float)(offset + i) * plot.Width / (float)(MaxSamples - 1);
+            float y = plot.Bottom - (float)(data[i] / 100.0) * plot.Height;
+            pts[i] = new PointF(x, y);
+        }
+        using (Pen p = new Pen(color, 2.2f))
+        {
+            p.StartCap = LineCap.Round;
+            p.EndCap = LineCap.Round;
+            p.LineJoin = LineJoin.Round;
+            if (pts.Length > 1) g.DrawLines(p, pts);
+        }
+        using (SolidBrush b = new SolidBrush(color))
+        {
+            PointF last = pts[pts.Length - 1];
+            g.FillEllipse(b, last.X - 3.5f, last.Y - 3.5f, 7f, 7f);
+        }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        Graphics g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(BgColor);
+
+        int plotLeft = 38;
+        int plotTop = 28;
+        int plotRight = 10;
+        int plotBottom = 10;
+        Rectangle plot = new Rectangle(plotLeft, plotTop, Math.Max(20, Width - plotLeft - plotRight), Math.Max(20, Height - plotTop - plotBottom));
+
+        using (Font fLegend = new Font("Segoe UI Semibold", 9, FontStyle.Bold))
+        using (Font fSmall = new Font("Segoe UI", 8))
+        {
+            double lastCpu = _cpu.Count > 0 ? _cpu[_cpu.Count - 1] : 0;
+            double lastRam = _ram.Count > 0 ? _ram[_ram.Count - 1] : 0;
+            string cpuText = _cpu.Count > 0 ? ("CPU  " + ((int)Math.Round(lastCpu)) + "%") : "CPU  —";
+            string ramText = _ram.Count > 0 ? ("RAM  " + ((int)Math.Round(lastRam)) + "%") : "RAM  —";
+            using (SolidBrush bCpu = new SolidBrush(CpuColor)) { g.DrawString(cpuText, fLegend, bCpu, plot.Left, 4); }
+            float cpuW = g.MeasureString(cpuText, fLegend).Width;
+            using (SolidBrush bRam = new SolidBrush(RamColor)) { g.DrawString(ramText, fLegend, bRam, plot.Left + cpuW + 18, 4); }
+            using (SolidBrush bMuted = new SolidBrush(MutedColor))
+            {
+                StringFormat sfRight = new StringFormat();
+                sfRight.Alignment = StringAlignment.Far;
+                g.DrawString("60 с", fSmall, bMuted, new RectangleF(plot.Right - 60, 6, 60, 16), sfRight);
+            }
+
+            using (Pen gridPen = new Pen(GridColor, 1f))
+            using (SolidBrush bMuted = new SolidBrush(MutedColor))
+            {
+                int[] marks = new int[] { 0, 50, 100 };
+                for (int i = 0; i < marks.Length; i++)
+                {
+                    int val = marks[i];
+                    int y = plot.Bottom - (int)Math.Round(plot.Height * (val / 100.0));
+                    gridPen.DashStyle = (val == 0) ? DashStyle.Solid : DashStyle.Dot;
+                    g.DrawLine(gridPen, plot.Left, y, plot.Right, y);
+                    StringFormat sf = new StringFormat();
+                    sf.Alignment = StringAlignment.Far;
+                    sf.LineAlignment = StringAlignment.Center;
+                    g.DrawString(val + "%", fSmall, bMuted, new RectangleF(0, y - 8, plotLeft - 5, 16), sf);
+                }
+            }
+
+            DrawSeries(g, _cpu, CpuColor, plot);
+            DrawSeries(g, _ram, RamColor, plot);
+
+            if (_cpu.Count == 0 && _ram.Count == 0)
+            {
+                using (SolidBrush bMuted = new SolidBrush(MutedColor))
+                using (Font fEmpty = new Font("Segoe UI", 9))
+                using (StringFormat sfC = new StringFormat())
+                {
+                    sfC.Alignment = StringAlignment.Center;
+                    sfC.LineAlignment = StringAlignment.Center;
+                    g.DrawString("Сбор данных…", fEmpty, bMuted, plot, sfC);
+                }
+            }
+        }
+    }
+}
 '@ -ReferencedAssemblies $refs
 }
 
-$script:Colors = @{
-    Bg = '#0d1117'; Panel = '#161b22'; Card = '#1b2230'; Border = '#2d3748'
-    Text = '#e6edf3'; Muted = '#8b949e'; Accent = '#3b82f6'; AccentDark = '#2563eb'
-    Green = '#22c55e'; GreenDark = '#16a34a'; Red = '#ef4444'; Yellow = '#eab308'
+$script:Themes = @{
+    Dark = [ordered]@{
+        Bg = '#0d1117'; Sidebar = '#101722'; Panel = '#161d29'; Card = '#1b2433'; CardAlt = '#151e2c'; Row = '#111823'; Border = '#2b374a'
+        Text = '#e6edf3'; Muted = '#93a4b8'; Accent = '#3b82f6'; AccentHover = '#4b8ff7'; AccentText = '#ffffff'
+        Green = '#22c55e'; Yellow = '#eab308'; Red = '#ef4444'; Blue = '#60a5fa'
+        InputBg = '#0a0f17'; LogText = '#c9d1d9'
+        ButtonBg = '#1f2a3c'; ButtonHover = '#2b3a52'; ButtonBorder = '#34445c'; ButtonFg = '#e2e8f0'
+        PrimaryBg = '#2563eb'; PrimaryHover = '#3b82f6'; PrimaryBorder = '#4f8ef7'; PrimaryFg = '#ffffff'
+        DangerBg = '#3a1f24'; DangerBorder = '#7f3440'; DangerFg = '#fca5a5'
+        NavActiveBg = '#22314a'; NavActiveFg = '#e6edf3'; NavHoverBg = '#182333'; NavFg = '#a9bdd6'; NavBorder = '#2b374a'
+        CheckBg = '#0f1724'; CheckBorder = '#5f7a9c'; CheckHover = '#93c5fd'; CheckDisabledBlock = '#141e2e'; CheckDisabledBorder = '#4b607a'; CheckDisabledText = '#a9bdd6'; CheckedColor = '#3b82f6'; CheckColor = '#ffffff'
+        DisabledFill = '#182235'; DisabledText = '#b0c0d6'
+        GaugeTrack = '#2b374a'
+    }
+    Light = [ordered]@{
+        Bg = '#f1f5fb'; Sidebar = '#ffffff'; Panel = '#ffffff'; Card = '#ffffff'; CardAlt = '#f6f9fe'; Row = '#f7faff'; Border = '#d6e0ed'
+        Text = '#142033'; Muted = '#5c6b82'; Accent = '#2563eb'; AccentHover = '#1d4ed8'; AccentText = '#ffffff'
+        Green = '#15803d'; Yellow = '#b45309'; Red = '#dc2626'; Blue = '#2563eb'
+        InputBg = '#ffffff'; LogText = '#1f2937'
+        ButtonBg = '#e8eef7'; ButtonHover = '#dbe6f5'; ButtonBorder = '#c3d2e6'; ButtonFg = '#142033'
+        PrimaryBg = '#2563eb'; PrimaryHover = '#1d4ed8'; PrimaryBorder = '#1d4ed8'; PrimaryFg = '#ffffff'
+        DangerBg = '#fdecec'; DangerBorder = '#f0a6a6'; DangerFg = '#b91c1c'
+        NavActiveBg = '#e1edff'; NavActiveFg = '#1d4ed8'; NavHoverBg = '#eef4fd'; NavFg = '#42526b'; NavBorder = '#d6e0ed'
+        CheckBg = '#ffffff'; CheckBorder = '#7490b4'; CheckHover = '#2563eb'; CheckDisabledBlock = '#eef2f8'; CheckDisabledBorder = '#b4c2d6'; CheckDisabledText = '#52647e'; CheckedColor = '#2563eb'; CheckColor = '#ffffff'
+        DisabledFill = '#dfe6f1'; DisabledText = '#60718a'
+        GaugeTrack = '#dbe4f0'
+    }
 }
 
-$script:Form = New-Object System.Windows.Forms.Form
-$script:Form.Text = 'MultiClean — очистка и здоровье Windows'
-$script:Form.Size = New-Object System.Drawing.Size(1080, 760)
-$script:Form.MinimumSize = New-Object System.Drawing.Size(900, 640)
-$script:Form.StartPosition = 'CenterScreen'
-$script:Form.BackColor = Get-HexColor $Colors.Bg
-$script:Form.ForeColor = Get-HexColor $Colors.Text
-$script:Form.Font = New-Object System.Drawing.Font('Segoe UI', 9.5)
-$script:Form.KeyPreview = $true
+$script:SettingsPath = Join-Path $env:LOCALAPPDATA 'MultiClean\settings.json'
+$script:DarkTheme = $true
+try {
+    if (Test-Path -LiteralPath $script:SettingsPath) {
+        $s = Get-Content -LiteralPath $script:SettingsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($s.theme -eq 'light') { $script:DarkTheme = $false }
+    }
+} catch {}
+$script:Palette = $script:Themes['Dark']
+if (-not $script:DarkTheme) { $script:Palette = $script:Themes['Light'] }
 
-$script:Form.Add_FormClosing({
-    param($s, $e)
-    if ($script:Busy) { $e.Cancel = $true; return }
-})
+function Get-HexColor([string]$hex) { return [System.Drawing.ColorTranslator]::FromHtml($hex) }
+function Get-ThemeColor([string]$Role) {
+    if ($script:Palette.Contains($Role)) { return Get-HexColor ([string]$script:Palette[$Role]) }
+    return Get-HexColor '#e6edf3'
+}
 
-$script:FontTitle = New-Object System.Drawing.Font('Segoe UI Semibold', 16, [System.Drawing.FontStyle]::Bold)
-$script:FontCardValue = New-Object System.Drawing.Font('Segoe UI Semibold', 13, [System.Drawing.FontStyle]::Bold)
-$script:FontCardLabel = New-Object System.Drawing.Font('Segoe UI', 9)
-$script:FontSection = New-Object System.Drawing.Font('Segoe UI Semibold', 11, [System.Drawing.FontStyle]::Bold)
-$script:FontSmall = New-Object System.Drawing.Font('Segoe UI', 8.5)
-$script:FontLog = New-Object System.Drawing.Font('Consolas', 9)
+function Get-ShiftedColor([string]$Hex, [int]$Delta) {
+    $c = Get-HexColor $Hex
+    $r = [Math]::Min(255, [Math]::Max(0, $c.R + $Delta))
+    $g = [Math]::Min(255, [Math]::Max(0, $c.G + $Delta))
+    $b = [Math]::Min(255, [Math]::Max(0, $c.B + $Delta))
+    return [System.Drawing.Color]::FromArgb(255, $r, $g, $b)
+}
+
+function Apply-ButtonTheme {
+    param($Btn, [string]$Style)
+    $p = $script:Palette
+    $Btn.BorderThickness = 1
+    switch ($Style) {
+        'Primary' {
+            $Btn.BackColor = Get-HexColor $p.PrimaryBg
+            $Btn.ForeColor = Get-HexColor $p.PrimaryFg
+            $Btn.HoverColor = Get-HexColor $p.PrimaryHover
+            $Btn.PressColor = Get-HexColor $p.AccentHover
+            $Btn.BorderColor = Get-HexColor $p.PrimaryBorder
+            $Btn.DisabledFill = Get-HexColor $p.DisabledFill
+            $Btn.DisabledText = Get-HexColor $p.DisabledText
+        }
+        'Danger' {
+            $Btn.BackColor = Get-HexColor $p.DangerBg
+            $Btn.ForeColor = Get-HexColor $p.DangerFg
+            $Btn.HoverColor = Get-ShiftedColor $p.DangerBg 24
+            $Btn.PressColor = Get-ShiftedColor $p.DangerBg -12
+            $Btn.BorderColor = Get-HexColor $p.DangerBorder
+            $Btn.DisabledFill = Get-HexColor $p.DisabledFill
+            $Btn.DisabledText = Get-HexColor $p.DisabledText
+        }
+        'Nav' {
+            if ($Btn.Active) {
+                $Btn.BackColor = Get-HexColor $p.NavActiveBg
+                $Btn.ForeColor = Get-HexColor $p.NavActiveFg
+                $Btn.HoverColor = Get-HexColor $p.NavActiveBg
+                $Btn.PressColor = Get-HexColor $p.NavActiveBg
+            } else {
+                $Btn.BackColor = Get-HexColor $p.Sidebar
+                $Btn.ForeColor = Get-HexColor $p.NavFg
+                $Btn.HoverColor = Get-HexColor $p.NavHoverBg
+                $Btn.PressColor = Get-HexColor $p.NavHoverBg
+            }
+            $Btn.BorderThickness = 0
+            $Btn.DisabledFill = Get-HexColor $p.Sidebar
+            $Btn.DisabledText = Get-HexColor $p.CheckDisabledText
+        }
+        default {
+            $Btn.BackColor = Get-HexColor $p.ButtonBg
+            $Btn.ForeColor = Get-HexColor $p.ButtonFg
+            $Btn.HoverColor = Get-HexColor $p.ButtonHover
+            $Btn.PressColor = Get-ShiftedColor $p.ButtonBg -14
+            $Btn.BorderColor = Get-HexColor $p.ButtonBorder
+            $Btn.DisabledFill = Get-HexColor $p.DisabledFill
+            $Btn.DisabledText = Get-HexColor $p.DisabledText
+        }
+    }
+    $Btn.Invalidate()
+}
 
 function New-Label {
-    param([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H, $Font, [string]$Color, [string]$Orientation = 'TopLeft')
+    param([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H, $Font, [string]$Role = 'Text', [string]$Align = 'TopLeft', $Parent = $null)
     $l = New-Object System.Windows.Forms.Label
     $l.Text = $Text
     $l.Location = New-Object System.Drawing.Point($X, $Y)
     $l.Size = New-Object System.Drawing.Size($W, $H)
     $l.Font = $Font
-    $l.ForeColor = Get-HexColor $Color
+    $l.ForeColor = Get-ThemeColor $Role
     $l.BackColor = [System.Drawing.Color]::Transparent
-    $l.TextAlign = $Orientation
+    $l.Tag = "Label:$Role"
+    $l.TextAlign = [System.Drawing.ContentAlignment]$Align
     $l.AutoEllipsis = $false
-    $script:Form.Controls.Add($l)
+    $l.UseMnemonic = $false
+    if ($null -eq $Parent) { $script:Form.Controls.Add($l) } else { $Parent.Controls.Add($l) }
     return $l
 }
 
 function New-Button {
-    param(
-        [string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H,
-        [string]$Bg, [string]$Fg = '#ffffff',
-        [int]$Radius = 12, [string]$Border = '',
-        [string]$DisabledFill = '#182235', [string]$DisabledText = '#b0c0d6'
-    )
+    param([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H, [string]$Style = 'Secondary', [int]$Radius = 12, [float]$FontSize = 9.5, [string]$Align = 'MiddleCenter', $Parent = $null)
     $b = New-Object RoundButton
     $b.Text = $Text
     $b.Location = New-Object System.Drawing.Point($X, $Y)
     $b.Size = New-Object System.Drawing.Size($W, $H)
-    $b.BackColor = Get-HexColor $Bg
-    $b.ForeColor = Get-HexColor $Fg
-    $b.Font = New-Object System.Drawing.Font('Segoe UI Semibold', 9.5)
+    $b.Font = New-Object System.Drawing.Font('Segoe UI Semibold', $FontSize)
     $b.CornerRadius = $Radius
-    $c = Get-HexColor $Bg
-    $b.HoverColor = [System.Drawing.Color]::FromArgb(255, [Math]::Min(255, $c.R + 22), [Math]::Min(255, $c.G + 22), [Math]::Min(255, $c.B + 22))
-    $b.PressColor = [System.Drawing.Color]::FromArgb(255, [Math]::Max(0, $c.R - 18), [Math]::Max(0, $c.G - 18), [Math]::Max(0, $c.B - 18))
-    $b.DisabledFill = Get-HexColor $DisabledFill
-    $b.DisabledText = Get-HexColor $DisabledText
-    $b.BorderThickness = 0
-    if ($Border -ne '') {
-        $b.BorderColor = Get-HexColor $Border
-        $b.BorderThickness = 1
-    }
-    $script:Form.Controls.Add($b)
+    $b.CaptionAlign = [System.Drawing.ContentAlignment]$Align
+    $b.Tag = @{ Kind = 'Btn'; Style = $Style }
+    Apply-ButtonTheme $b $Style
+    if ($null -eq $Parent) { $script:Form.Controls.Add($b) } else { $Parent.Controls.Add($b) }
     return $b
 }
 
-$script:Title = New-Label -Text "MultiClean" -X 20 -Y 12 -W 300 -H 36 -Font $FontTitle -Color '#e6edf3'
-$script:SubTitle = New-Label -Text "Безопасная очистка и здоровье Windows" -X 22 -Y 46 -W 400 -H 20 -Font $FontSmall -Color '#8b949e'
+function New-CardPanel {
+    param([int]$X, [int]$Y, [int]$W, [int]$H, [string]$Role = 'Card', [int]$Radius = 14, $Parent = $null)
+    $p = New-Object System.Windows.Forms.Panel
+    $p.Location = New-Object System.Drawing.Point($X, $Y)
+    $p.Size = New-Object System.Drawing.Size($W, $H)
+    $p.BackColor = Get-ThemeColor $Role
+    $p.Tag = "Panel:$Role"
+    if ($Radius -gt 0) { $p.Region = [MultiCleanDrawing]::RoundedRegion($W, $H, $Radius) }
+    if ($null -eq $Parent) { $script:Form.Controls.Add($p) } else { $Parent.Controls.Add($p) }
+    return $p
+}
 
-$script:Badge = New-Label -Text "Пользователь" -X 610 -Y 30 -W 180 -H 22 -Font $FontSmall -Color '#8b949e' -Orientation 'MiddleRight'
-$script:BtnAdmin = New-Button -Text "Запустить от администратора" -X 800 -Y 21 -W 240 -H 36 -Bg '#1c2a40' -Fg '#e0f2fe' -Radius 17 -Border '#31537d'
-$script:BtnAdmin.Add_Click({
-    try {
-        Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',"`"$($script:ScriptPath)`"" -Verb RunAs -ErrorAction Stop | Out-Null
-        $script:Form.Close()
-    } catch {
-        [System.Windows.Forms.MessageBox]::Show("Запуск от администратора отменён или не удался.", 'MultiClean', 'OK', 'Information')
+function New-MeterBar {
+    param([int]$X, [int]$Y, [int]$W, [int]$H, [string]$ColorKey, $Parent = $null)
+    $m = New-Object MeterBar
+    $m.Location = New-Object System.Drawing.Point($X, $Y)
+    $m.Size = New-Object System.Drawing.Size($W, $H)
+    $m.BarColor = Get-ThemeColor $ColorKey
+    $m.TrackColor = Get-HexColor $script:Palette.Border
+    $m.BackColor = Get-ThemeColor 'Card'
+    $m.Tag = @{ Kind = 'Meter'; ColorKey = $ColorKey }
+    if ($null -eq $Parent) { $script:Form.Controls.Add($m) } else { $Parent.Controls.Add($m) }
+    return $m
+}
+
+function Apply-ThemeToControl {
+    param($Ctrl)
+    $tag = $Ctrl.Tag
+    if ($tag -is [string]) {
+        if ($tag -like 'Panel:*') {
+            $role = $tag.Substring(6)
+            $Ctrl.BackColor = Get-ThemeColor $role
+        } elseif ($tag -like 'Label:*') {
+            $role = $tag.Substring(6)
+            $Ctrl.ForeColor = Get-ThemeColor $role
+            $Ctrl.BackColor = [System.Drawing.Color]::Transparent
+        } elseif ($tag -eq 'Check') {
+            $p = $script:Palette
+            $Ctrl.BackColor = Get-HexColor $p.Row
+            $Ctrl.ForeColor = Get-HexColor $p.Text
+            $Ctrl.TextColor = Get-HexColor $p.Text
+            $Ctrl.DisabledTextColor = Get-HexColor $p.CheckDisabledText
+            $Ctrl.BoxColor = Get-HexColor $p.CheckBg
+            $Ctrl.BoxBorderColor = Get-HexColor $p.CheckBorder
+            $Ctrl.HoverBoxBorderColor = Get-HexColor $p.CheckHover
+            $Ctrl.DisabledBoxColor = Get-HexColor $p.CheckDisabledBlock
+            $Ctrl.DisabledBoxBorderColor = Get-HexColor $p.CheckDisabledBorder
+            $Ctrl.CheckedColor = Get-HexColor $p.CheckedColor
+            $Ctrl.CheckColor = Get-HexColor $p.CheckColor
+            $Ctrl.Invalidate()
+        } elseif ($tag -eq 'Log') {
+            $Ctrl.BackColor = Get-HexColor $script:Palette.InputBg
+            $Ctrl.ForeColor = Get-HexColor $script:Palette.LogText
+            try {
+                $selStart = $Ctrl.SelectionStart; $selLen = $Ctrl.SelectionLength
+                $Ctrl.SelectAll(); $Ctrl.SelectionColor = Get-HexColor $script:Palette.LogText; $Ctrl.Select($selStart, $selLen)
+            } catch {}
+        } elseif ($tag -eq 'CardText') {
+            $Ctrl.BackColor = Get-HexColor $script:Palette.Card
+            $Ctrl.ForeColor = Get-HexColor $script:Palette.Text
+        } elseif ($tag -eq 'Gauge') {
+            $Ctrl.TrackColor = Get-HexColor $script:Palette.GaugeTrack
+            $Ctrl.TextColor = Get-HexColor $script:Palette.Text
+            $Ctrl.MutedColor = Get-HexColor $script:Palette.Muted
+            $Ctrl.GreenColor = Get-HexColor $script:Palette.Green
+            $Ctrl.YellowColor = Get-HexColor $script:Palette.Yellow
+            $Ctrl.RedColor = Get-HexColor $script:Palette.Red
+            $Ctrl.AccentColor = Get-HexColor $script:Palette.Accent
+            $Ctrl.Invalidate()
+        } elseif ($tag -eq 'Chart') {
+            $Ctrl.BgColor = Get-HexColor $script:Palette.Card
+            $Ctrl.GridColor = Get-HexColor $script:Palette.Border
+            $Ctrl.TextColor = Get-HexColor $script:Palette.Text
+            $Ctrl.MutedColor = Get-HexColor $script:Palette.Muted
+            $Ctrl.CpuColor = Get-HexColor $script:Palette.Blue
+            $Ctrl.RamColor = Get-HexColor $script:Palette.Green
+            $Ctrl.Invalidate()
+        }
+    } elseif ($tag -is [hashtable]) {
+        if ($tag.Kind -eq 'Btn') { Apply-ButtonTheme $Ctrl $tag.Style }
+        elseif ($tag.Kind -eq 'Meter') {
+            $Ctrl.BarColor = Get-ThemeColor $tag.ColorKey
+            $Ctrl.TrackColor = Get-HexColor $script:Palette.Border
+            $Ctrl.Invalidate()
+        }
     }
-})
+    foreach ($child in @($Ctrl.Controls)) { Apply-ThemeToControl $child }
+}
 
-# --- Карточки ---
-$cardW = 244; $cardH = 92; $gap = 14; $startX = 20; $cardY = 82
-$cards = @(
-    @{ Key = 'Disk'; Title = 'ДИСК C:'; Sub = ''; Value = '—'; BarColor = '#3b82f6' },
-    @{ Key = 'Ram';  Title = 'ПАМЯТЬ'; Sub = ''; Value = '—'; BarColor = '#22c55e' },
-    @{ Key = 'Cpu';  Title = 'ПРОЦЕССОР'; Sub = ''; Value = '—'; BarColor = '#eab308' },
-    @{ Key = 'Uptime'; Title = 'АПТАЙМ'; Sub = ''; Value = '—'; BarColor = '#8b949e' }
-)
-$script:CardLabels = @{}
-$script:CardBars = @{}
-for ($i = 0; $i -lt $cards.Count; $i++) {
-    $c = $cards[$i]
-    $x = $startX + $i * ($cardW + $gap)
-    $panel = New-Object System.Windows.Forms.Panel
-    $panel.Location = New-Object System.Drawing.Point($x, $cardY)
-    $panel.Size = New-Object System.Drawing.Size($cardW, $cardH)
-    $panel.BackColor = Get-HexColor $Colors.Card
-    $panel.Padding = New-Object System.Windows.Forms.Padding(12)
-    $script:Form.Controls.Add($panel)
+function Apply-Theme {
+    if ($script:DarkTheme) { $script:Palette = $script:Themes['Dark'] } else { $script:Palette = $script:Themes['Light'] }
+    if ($script:Form) {
+        $script:Form.BackColor = Get-HexColor $script:Palette.Bg
+        $script:Form.ForeColor = Get-HexColor $script:Palette.Text
+        Apply-ThemeToControl $script:Form
+    }
+    if ($script:BtnTheme) {
+        if ($script:DarkTheme) { $script:BtnTheme.Text = 'Светлая тема' } else { $script:BtnTheme.Text = 'Тёмная тема' }
+    }
+}
 
-    $tl = New-Object System.Windows.Forms.Label
-    $tl.Text = $c.Title; $tl.Location = New-Object System.Drawing.Point(12, 8); $tl.Size = New-Object System.Drawing.Size(210, 18)
-    $tl.ForeColor = Get-HexColor '#8b949e'; $tl.Font = $FontSmall; $tl.BackColor = [System.Drawing.Color]::Transparent
-    $panel.Controls.Add($tl)
-
-    $vl = New-Object System.Windows.Forms.Label
-    $vl.Text = '—'; $vl.Location = New-Object System.Drawing.Point(12, 26); $vl.Size = New-Object System.Drawing.Size(220, 26)
-    $vl.ForeColor = Get-HexColor '#e6edf3'; $vl.Font = $FontCardValue; $vl.BackColor = [System.Drawing.Color]::Transparent
-    $panel.Controls.Add($vl)
-    $script:CardLabels[$c.Key] = $vl
-
-    $sl = New-Object System.Windows.Forms.Label
-    $sl.Text = ''; $sl.Location = New-Object System.Drawing.Point(12, 54); $sl.Size = New-Object System.Drawing.Size(220, 16)
-    $sl.ForeColor = Get-HexColor '#8b949e'; $sl.Font = $FontSmall; $sl.BackColor = [System.Drawing.Color]::Transparent
-    $panel.Controls.Add($sl)
-    $script:CardLabels[$c.Key + 'Sub'] = $sl
-
-    $bar = New-Object System.Windows.Forms.Panel
-    $bar.Location = New-Object System.Drawing.Point(12, 74); $bar.Size = New-Object System.Drawing.Size(220, 8)
-    $bar.BackColor = Get-HexColor '#2d3748'
-    $fill = New-Object System.Windows.Forms.Panel
-    $fill.Location = New-Object System.Drawing.Point(0, 0); $fill.Size = New-Object System.Drawing.Size(0, 8)
-    $fill.BackColor = Get-HexColor $c.BarColor
-    $bar.Controls.Add($fill)
-    $panel.Controls.Add($bar)
-    $script:CardBars[$c.Key] = $fill
+function Save-Settings {
+    try {
+        $dir = Split-Path -Path $script:SettingsPath -Parent
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $theme = 'dark'
+        if (-not $script:DarkTheme) { $theme = 'light' }
+        [IO.File]::WriteAllText($script:SettingsPath, (@{ theme = $theme } | ConvertTo-Json), [Text.UTF8Encoding]::new($false))
+    } catch {}
 }

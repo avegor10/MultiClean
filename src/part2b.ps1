@@ -1,8 +1,14 @@
-
 if ($SelfTest) {
-    $s = Get-ScanData
-    Write-Output ("OS=" + $s.OsName + " | build=" + $s.Build + " | CPU=" + $s.CpuLoad + "% | RAM=" + $s.RamUsed + "/" + $s.RamTotal + " GB | C_free=" + [math]::Round($s.FreeDisk / 1GB, 2) + " GB | uptime=" + $s.Uptime)
-    Write-Output ("UserTemp=" + (Format-Bytes $s.UserTempBytes) + " (" + $s.UserTempCount + ") | WinTemp=" + (Format-Bytes $s.WinTempBytes) + " (" + $s.WinTempCount + ") | Shader=" + (Format-Bytes $s.ShaderBytes) + " | WU=" + (Format-Bytes $s.WuBytes) + " | Bin=" + $s.RecycleCount + "/" + (Format-Bytes $s.RecycleBytes))
+    $h = Get-HealthData
+    Write-Output ("Health: score=" + $h.Score + " status=" + $h.Status)
+    Write-Output ("OS=" + $h.OsName + " build=" + $h.OsBuild + " | CPU=" + $h.CpuName + " (" + $h.CpuCores + "c/" + $h.CpuThreads + "t) load=" + $h.CpuLoad + "% | RAM=" + $h.RamUsed + "/" + $h.RamTotal + " GB (" + $h.RamPct + "%)")
+    Write-Output ("Disk free=" + [math]::Round($h.DiskFree / 1GB, 2) + " GB (" + $h.DiskFreePct + "%) model=" + $h.DiskModel + " | GPU=" + $h.GpuNames)
+    Write-Output ("Defender=" + $h.Defender + " Firewall=" + $h.Firewall + " PendingReboot=" + $h.PendingReboot + " WindowsOld=" + $h.WindowsOld + " Net=" + $h.Network)
+    Write-Output ("Uptime=" + $h.UptimeText + " | LastUpdate=" + $h.LastUpdate)
+    $bDef = $script:CleanupDefs | Where-Object { $_.Key -eq 'BrowserCaches' } | Select-Object -First 1
+    $bSize = [int64]0
+    if ($bDef) { $bSize = [int64](Measure-Category $bDef).Bytes }
+    Write-Output ("BrowserCache=" + (Format-Bytes $bSize))
     $sb = Join-Path $env:TEMP ("MultiCleanSelfTest_" + $PID)
     New-Item -ItemType Directory -Path $sb -Force | Out-Null
     $oldFile = Join-Path $sb 'old.tmp'
