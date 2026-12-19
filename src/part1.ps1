@@ -44,6 +44,7 @@ public static class MultiCleanNative
     private static extern ulong GetTickCount64();
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr hObject);
     [DllImport("kernel32.dll", EntryPoint = "K32EmptyWorkingSet")] private static extern bool EmptyWorkingSet(IntPtr hProcess);
@@ -300,6 +301,7 @@ public static class MultiCleanNative
 }
 
 try { [MultiCleanNative]::InitCpu() } catch {}
+try { if (-not $SelfTest) { [void][MultiCleanNative]::SetProcessDPIAware() } } catch {}
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)

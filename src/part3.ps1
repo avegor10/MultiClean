@@ -566,7 +566,7 @@ $script:Themes = @{
         FocusColor = '#ffffff'; DisabledBorderColor = '#5f7594'
         DisabledCheckFill = '#31465d'; DisabledCheckBorder = '#4d6684'; DisabledCheckColor = '#c4d4e6'
         ButtonBg = '#1f2a3c'; ButtonHover = '#2b3a52'; ButtonBorder = '#34445c'; ButtonFg = '#e2e8f0'
-        PrimaryBg = '#2563eb'; PrimaryHover = '#3b82f6'; PrimaryBorder = '#4f8ef7'; PrimaryFg = '#ffffff'
+        PrimaryBg = '#2563eb'; PrimaryHover = '#1d4ed8'; PrimaryBorder = '#4f8ef7'; PrimaryFg = '#ffffff'
         DangerBg = '#3a1f24'; DangerBorder = '#7f3440'; DangerFg = '#fca5a5'
         NavActiveBg = '#22314a'; NavActiveFg = '#e6edf3'; NavHoverBg = '#182333'; NavFg = '#a9bdd6'; NavBorder = '#2b374a'
         CheckBg = '#0f1724'; CheckBorder = '#5f7a9c'; CheckHover = '#93c5fd'; CheckDisabledBlock = '#141e2e'; CheckDisabledBorder = '#4b607a'; CheckDisabledText = '#a9bdd6'; CheckedColor = '#3b82f6'; CheckColor = '#ffffff'

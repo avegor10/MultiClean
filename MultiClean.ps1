@@ -47,6 +47,7 @@ public static class MultiCleanNative
     private static extern ulong GetTickCount64();
     [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("kernel32.dll")] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, int dwProcessId);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr hObject);
     [DllImport("kernel32.dll", EntryPoint = "K32EmptyWorkingSet")] private static extern bool EmptyWorkingSet(IntPtr hProcess);
@@ -303,6 +304,7 @@ public static class MultiCleanNative
 }
 
 try { [MultiCleanNative]::InitCpu() } catch {}
+try { if (-not $SelfTest) { [void][MultiCleanNative]::SetProcessDPIAware() } } catch {}
 
 [System.Windows.Forms.Application]::EnableVisualStyles()
 [System.Windows.Forms.Application]::SetCompatibleTextRenderingDefault($false)
@@ -2482,7 +2484,7 @@ $script:Themes = @{
         FocusColor = '#ffffff'; DisabledBorderColor = '#5f7594'
         DisabledCheckFill = '#31465d'; DisabledCheckBorder = '#4d6684'; DisabledCheckColor = '#c4d4e6'
         ButtonBg = '#1f2a3c'; ButtonHover = '#2b3a52'; ButtonBorder = '#34445c'; ButtonFg = '#e2e8f0'
-        PrimaryBg = '#2563eb'; PrimaryHover = '#3b82f6'; PrimaryBorder = '#4f8ef7'; PrimaryFg = '#ffffff'
+        PrimaryBg = '#2563eb'; PrimaryHover = '#1d4ed8'; PrimaryBorder = '#4f8ef7'; PrimaryFg = '#ffffff'
         DangerBg = '#3a1f24'; DangerBorder = '#7f3440'; DangerFg = '#fca5a5'
         NavActiveBg = '#22314a'; NavActiveFg = '#e6edf3'; NavHoverBg = '#182333'; NavFg = '#a9bdd6'; NavBorder = '#2b374a'
         CheckBg = '#0f1724'; CheckBorder = '#5f7a9c'; CheckHover = '#93c5fd'; CheckDisabledBlock = '#141e2e'; CheckDisabledBorder = '#4b607a'; CheckDisabledText = '#a9bdd6'; CheckedColor = '#3b82f6'; CheckColor = '#ffffff'
@@ -2804,7 +2806,9 @@ $script:FontNav = New-Object System.Drawing.Font('Segoe UI Semibold', 10)
 $script:FontLog = New-Object System.Drawing.Font('Consolas', 9)
 
 $script:Form = New-Object System.Windows.Forms.Form
-$script:Form.Text = 'MultiClean 2.0 — здоровье и очистка Windows'
+$script:Form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
+$script:Form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+$script:Form.Text = 'MultiClean 2.0.2 — здоровье и очистка Windows'
 $script:Form.ClientSize = New-Object System.Drawing.Size(1200, 740)
 $script:Form.StartPosition = 'CenterScreen'
 $script:Form.FormBorderStyle = 'FixedSingle'
@@ -2844,7 +2848,7 @@ foreach ($nd in $navDefs) {
 }
 
 $script:BtnTheme = New-Button -Text 'Светлая тема' -X 14 -Y 648 -W 178 -H 40 -Style 'Secondary' -Radius 12 -FontSize 9 -Parent $script:Sidebar
-$lblVersion = New-Label -Text 'MultiClean v2.0' -X 18 -Y 702 -W 170 -H 18 -Font $script:FontTiny -Role 'Muted' -Parent $script:Sidebar
+$lblVersion = New-Label -Text 'MultiClean v2.0.2' -X 18 -Y 702 -W 170 -H 18 -Font $script:FontTiny -Role 'Muted' -Parent $script:Sidebar
 
 $script:LblPageTitle = New-Label -Text 'Обзор системы' -X 224 -Y 15 -W 470 -H 32 -Font $script:FontPage -Role 'Text'
 $script:LblPageSub = New-Label -Text 'Оценка здоровья, железо, сеть и рекомендации' -X 225 -Y 48 -W 500 -H 18 -Font $script:FontSmall -Role 'Muted'

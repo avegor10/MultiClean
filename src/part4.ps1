@@ -32,7 +32,9 @@ $script:FontNav = New-Object System.Drawing.Font('Segoe UI Semibold', 10)
 $script:FontLog = New-Object System.Drawing.Font('Consolas', 9)
 
 $script:Form = New-Object System.Windows.Forms.Form
-$script:Form.Text = 'MultiClean 2.0 — здоровье и очистка Windows'
+$script:Form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
+$script:Form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Dpi
+$script:Form.Text = 'MultiClean 2.0.2 — здоровье и очистка Windows'
 $script:Form.ClientSize = New-Object System.Drawing.Size(1200, 740)
 $script:Form.StartPosition = 'CenterScreen'
 $script:Form.FormBorderStyle = 'FixedSingle'
@@ -72,7 +74,7 @@ foreach ($nd in $navDefs) {
 }
 
 $script:BtnTheme = New-Button -Text 'Светлая тема' -X 14 -Y 648 -W 178 -H 40 -Style 'Secondary' -Radius 12 -FontSize 9 -Parent $script:Sidebar
-$lblVersion = New-Label -Text 'MultiClean v2.0' -X 18 -Y 702 -W 170 -H 18 -Font $script:FontTiny -Role 'Muted' -Parent $script:Sidebar
+$lblVersion = New-Label -Text 'MultiClean v2.0.2' -X 18 -Y 702 -W 170 -H 18 -Font $script:FontTiny -Role 'Muted' -Parent $script:Sidebar
 
 $script:LblPageTitle = New-Label -Text 'Обзор системы' -X 224 -Y 15 -W 470 -H 32 -Font $script:FontPage -Role 'Text'
 $script:LblPageSub = New-Label -Text 'Оценка здоровья, железо, сеть и рекомендации' -X 225 -Y 48 -W 500 -H 18 -Font $script:FontSmall -Role 'Muted'
