@@ -1,0 +1,7 @@
+err.txt
+out.txt
+*.log
+*.tmp
+.vs/
+Thumbs.db
+Desktop.ini
