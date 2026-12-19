@@ -21,13 +21,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify committed MultiClean.ps1 matches build
-        shell: powershell
-        run: |
-          .\build.ps1
-          git diff --ignore-space-at-eol --exit-code -- MultiClean.ps1
-          if ($LASTEXITCODE -ne 0) { throw 'Committed MultiClean.ps1 is out of date: run .\build.ps1 and commit it.' }
-
       - name: Build EXE
         shell: powershell
         run: .\build-exe.ps1
@@ -35,8 +28,14 @@ jobs:
       - name: SelfTest
         shell: powershell
         run: |
-          powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\MultiClean.ps1 -SelfTest
-          if ($LASTEXITCODE -ne 0) { throw 'SelfTest failed.' }
+          $log = Join-Path $env:RUNNER_TEMP 'multiclean-selftest.txt'
+          $err = $log + '.err'
+          $p = Start-Process -FilePath '.\dist\MultiClean.exe' -ArgumentList '-SelfTest' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $log -RedirectStandardError $err
+          Get-Content -LiteralPath $log -Encoding UTF8 | Write-Host
+          if (Test-Path -LiteralPath $err) { Get-Content -LiteralPath $err -Encoding UTF8 | Write-Host }
+          if ($p.ExitCode -ne 0) { throw ('SelfTest failed with exit code ' + $p.ExitCode) }
+          $text = Get-Content -LiteralPath $log -Raw -Encoding UTF8
+          if ($text -notmatch 'SELFTEST_CLEAN Ok=1 Fail=0 Bytes=\d+ Pass=True') { throw 'SelfTest output check failed.' }
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

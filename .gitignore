@@ -6,3 +6,5 @@ out.txt
 Thumbs.db
 Desktop.ini
 dist/
+obj/
+bin/

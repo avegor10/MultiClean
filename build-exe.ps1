@@ -1,63 +1,21 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-
-& (Join-Path $root 'build.ps1')
-
-$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-if (-not (Test-Path -LiteralPath $csc)) {
-    $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe'
+$project = Join-Path $root 'MultiClean.csproj'
+$dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
+if (-not $dotnet) {
+    throw 'dotnet SDK not found. Install .NET SDK 8+ or Visual Studio 2022.'
 }
-if (-not (Test-Path -LiteralPath $csc)) {
-    throw 'csc.exe (.NET Framework 4.x) not found.'
-}
-
-$dist = Join-Path $root 'dist'
-if (-not (Test-Path -LiteralPath $dist)) {
-    New-Item -ItemType Directory -Path $dist -Force | Out-Null
-}
-$out = Join-Path $dist 'MultiClean.exe'
-$script = Join-Path $root 'MultiClean.ps1'
-$launcher = Join-Path $root 'launcher\MultiCleanLauncher.cs'
-$icon = Join-Path $root 'assets\multiclean.ico'
-
-if (-not (Test-Path -LiteralPath $script)) {
-    throw ('Script not found: ' + $script + ' (build.ps1 should have created it).')
-}
-if (-not (Test-Path -LiteralPath $launcher)) {
-    throw ('Launcher source not found: ' + $launcher)
-}
-
-$arguments = @(
-    '/nologo',
-    '/target:winexe',
-    '/optimize+',
-    '/codepage:65001',
-    '/r:System.dll',
-    '/r:System.Core.dll',
-    '/r:System.Drawing.dll',
-    '/r:System.Windows.Forms.dll',
-    ('/resource:{0},MultiClean.ps1' -f $script),
-    ('/out:{0}' -f $out)
-)
-$iconValid = $false
-if (Test-Path -LiteralPath $icon) {
-    try {
-        $iconLength = (Get-Item -LiteralPath $icon).Length
-        if ($iconLength -gt 0) { $iconValid = $true }
-    } catch {
-        $iconValid = $false
-    }
-}
-if ($iconValid) {
-    $arguments += ('/win32icon:{0}' -f $icon)
-} else {
-    Write-Host ('Icon not found or empty, building without it: ' + $icon)
-}
-$arguments += $launcher
-
-& $csc @arguments
+& $dotnet.Source build $project -c Release --nologo -v:minimal
 if ($LASTEXITCODE -ne 0) {
-    throw ('csc.exe failed with exit code ' + $LASTEXITCODE + '. Output: ' + $out)
+    throw ('dotnet build failed with exit code ' + $LASTEXITCODE + '.')
 }
-
+$dist = Join-Path $root 'dist'
+$out = Join-Path $dist 'MultiClean.exe'
+if (-not (Test-Path -LiteralPath $out)) {
+    throw ('EXE not found after build: ' + $out)
+}
+foreach ($extra in @('MultiClean.exe.config', 'MultiClean.pdb')) {
+    $p = Join-Path $dist $extra
+    if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+}
 Write-Host ('Built: ' + $out)
