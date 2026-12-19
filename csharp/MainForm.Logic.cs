@@ -4,6 +4,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace MultiClean
@@ -110,6 +112,10 @@ namespace MultiClean
             else if (key == "optimize")
             {
                 try { UpdateGameView(); } catch { }
+            }
+            else if (key == "disk")
+            {
+                try { UpdateDiskView(); } catch { }
             }
         }
 
@@ -338,6 +344,11 @@ namespace MultiClean
             try { if (_btnRamTrim != null) _btnRamTrim.Enabled = enabled; } catch { }
             try { if (_btnAdmin != null) _btnAdmin.Enabled = enabled; } catch { }
             try { if (_btnTheme != null) _btnTheme.Enabled = enabled; } catch { }
+            try { if (_btnDiskScan != null) _btnDiskScan.Enabled = enabled; } catch { }
+            try { if (_diskCombo != null) _diskCombo.Enabled = enabled; } catch { }
+            try { if (_btnDiskUp != null) _btnDiskUp.Enabled = enabled && !string.IsNullOrEmpty(_diskCurrentPath) && GetParentDiskPath(_diskCurrentPath) != null; } catch { }
+            try { if (_btnDiskOpen != null) _btnDiskOpen.Enabled = enabled && !string.IsNullOrEmpty(_diskCurrentPath); } catch { }
+            try { if (_btnDiskCancel != null) _btnDiskCancel.Enabled = !enabled && _diskScanning; } catch { }
         }
 
         private void RunCleanup()
@@ -603,7 +614,7 @@ namespace MultiClean
         private void StartOverviewTimer()
         {
             if (_overviewTimer != null) return;
-            _overviewTimer = new Timer();
+            _overviewTimer = new System.Windows.Forms.Timer();
             _overviewTimer.Interval = 1000;
             _overviewTimer.Tick += OverviewTimer_Tick;
             _overviewTimer.Start();
@@ -633,6 +644,249 @@ namespace MultiClean
                 }
             }
             catch { }
+        }
+
+        private string GetParentDiskPath(string path)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(path)) return null;
+                string trimmed = path.TrimEnd('\\');
+                if (trimmed.Length <= 2) return null;
+                DirectoryInfo parent = Directory.GetParent(path);
+                if (parent != null) return parent.FullName;
+                string dir = Path.GetDirectoryName(trimmed);
+                return string.IsNullOrEmpty(dir) ? null : dir;
+            }
+            catch { return null; }
+        }
+
+        private void UpdateDiskView()
+        {
+            if (_diskScanning) return;
+            if (string.IsNullOrEmpty(_diskCurrentPath))
+            {
+                DriveItem d = _diskCombo != null ? _diskCombo.SelectedItem as DriveItem : null;
+                if (d != null && _lblDiskPath != null) _lblDiskPath.Text = "Выбран диск " + d.Path + " — нажмите «Сканировать».";
+                if (_btnDiskUp != null) _btnDiskUp.Enabled = false;
+                if (_btnDiskOpen != null) _btnDiskOpen.Enabled = false;
+                return;
+            }
+            if (!_busy)
+            {
+                if (_btnDiskUp != null) _btnDiskUp.Enabled = GetParentDiskPath(_diskCurrentPath) != null;
+                if (_btnDiskOpen != null) _btnDiskOpen.Enabled = true;
+            }
+        }
+
+        private void DiskCombo_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            if (_diskScanning || _busy) return;
+            _diskCurrentPath = "";
+            if (_diskFoldersList != null) _diskFoldersList.Items.Clear();
+            if (_diskFilesList != null) _diskFilesList.Items.Clear();
+            if (_lblDiskStatus != null) _lblDiskStatus.Text = "Готово к сканированию";
+            UpdateDiskView();
+        }
+
+        private void BtnDiskScan_Click(object sender, EventArgs e)
+        {
+            if (_busy || _diskScanning) return;
+            DriveItem d = _diskCombo != null ? _diskCombo.SelectedItem as DriveItem : null;
+            if (d == null || string.IsNullOrEmpty(d.Path))
+            {
+                MessageBox.Show(this, "Выберите диск для анализа.", "MultiClean", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
+            StartDiskScan(d.Path);
+        }
+
+        private void BtnDiskCancel_Click(object sender, EventArgs e)
+        {
+            if (_diskScanCts != null && !_diskScanCts.IsCancellationRequested)
+            {
+                _diskScanCts.Cancel();
+                if (_lblDiskStatus != null) _lblDiskStatus.Text = "Отмена…";
+                if (_btnDiskCancel != null) _btnDiskCancel.Enabled = false;
+            }
+        }
+
+        private void BtnDiskUp_Click(object sender, EventArgs e)
+        {
+            if (_busy || _diskScanning || string.IsNullOrEmpty(_diskCurrentPath)) return;
+            string parent = GetParentDiskPath(_diskCurrentPath);
+            if (parent != null) StartDiskScan(parent);
+        }
+
+        private void OpenDiskInExplorer(string folder, string selectFile)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(selectFile) && File.Exists(selectFile))
+                {
+                    Process.Start("explorer.exe", "/select,\"" + selectFile + "\"");
+                }
+                else if (!string.IsNullOrEmpty(folder) && Directory.Exists(folder))
+                {
+                    Process.Start("explorer.exe", "\"" + folder + "\"");
+                }
+                else
+                {
+                    Process.Start("explorer.exe");
+                }
+            }
+            catch (Exception ex)
+            {
+                WriteLog("Не удалось открыть Проводник: " + ex.Message, "warn");
+            }
+        }
+
+        private void BtnDiskOpen_Click(object sender, EventArgs e)
+        {
+            if (_busy || _diskScanning) return;
+            DiskEntry fe = _diskFilesList != null ? _diskFilesList.SelectedItem as DiskEntry : null;
+            DiskEntry de = _diskFoldersList != null ? _diskFoldersList.SelectedItem as DiskEntry : null;
+            if (fe != null && File.Exists(fe.FullPath)) OpenDiskInExplorer(null, fe.FullPath);
+            else if (de != null && Directory.Exists(de.FullPath)) OpenDiskInExplorer(de.FullPath, null);
+            else OpenDiskInExplorer(_diskCurrentPath, null);
+        }
+
+        private void DiskFoldersList_DoubleClick(object sender, EventArgs e)
+        {
+            if (_busy || _diskScanning || _diskFoldersList == null) return;
+            DiskEntry entry = _diskFoldersList.SelectedItem as DiskEntry;
+            if (entry != null && entry.IsDirectory && Directory.Exists(entry.FullPath)) StartDiskScan(entry.FullPath);
+        }
+
+        private void DiskFilesList_DoubleClick(object sender, EventArgs e)
+        {
+            if (_busy || _diskScanning || _diskFilesList == null) return;
+            DiskEntry entry = _diskFilesList.SelectedItem as DiskEntry;
+            if (entry != null && File.Exists(entry.FullPath)) OpenDiskInExplorer(null, entry.FullPath);
+        }
+
+        private async void StartDiskScan(string path)
+        {
+            if (_diskScanning || _busy || string.IsNullOrEmpty(path)) return;
+            if (!Directory.Exists(path))
+            {
+                if (_lblDiskStatus != null) _lblDiskStatus.Text = "Папка недоступна";
+                return;
+            }
+            _diskScanning = true;
+            _busy = true;
+            _diskCurrentPath = path;
+            if (_diskFoldersList != null) _diskFoldersList.Items.Clear();
+            if (_diskFilesList != null) _diskFilesList.Items.Clear();
+            _lblDiskPath.Text = "Текущая папка: " + path + " • идёт сканирование…";
+            _lblDiskStatus.Text = "Сканирую…";
+            if (_diskProgress != null) { _diskProgress.Visible = true; _diskProgress.Style = ProgressBarStyle.Marquee; }
+            SetButtonsEnabled(false);
+            if (_btnDiskCancel != null) _btnDiskCancel.Enabled = true;
+            CancellationTokenSource cts = new CancellationTokenSource();
+            _diskScanCts = cts;
+            try
+            {
+                DiskScanResult result = await Task.Run(delegate
+                {
+                    return DiskAnalyzer.ScanFolder(path, cts.Token, delegate (long files, string cur)
+                    {
+                        try
+                        {
+                            if (!IsHandleCreated || IsDisposed) return;
+                            string shown = cur ?? "";
+                            if (shown.Length > 65) shown = "…" + shown.Substring(shown.Length - 64);
+                            BeginInvoke((Action)delegate
+                            {
+                                if (!_diskScanning || _lblDiskPath == null) return;
+                                _lblDiskPath.Text = "Сканирую: файлов " + files.ToString("N0") + " • " + shown;
+                            });
+                        }
+                        catch { }
+                    });
+                });
+                if (!_diskScanning || _diskScanCts != cts) return;
+                _diskCurrentPath = string.IsNullOrEmpty(result.RootPath) ? path : result.RootPath;
+                if (result.Cancelled)
+                {
+                    _lblDiskStatus.Text = "Отменено";
+                    _lblDiskPath.Text = "Текущая папка: " + path + " • сканирование отменено";
+                }
+                else
+                {
+                    if (_diskFoldersList != null)
+                    {
+                        foreach (DiskEntry entry in result.Folders) _diskFoldersList.Items.Add(entry);
+                    }
+                    if (_diskFilesList != null)
+                    {
+                        foreach (DiskEntry file in result.Files) _diskFilesList.Items.Add(file);
+                    }
+                    _lblDiskPath.Text = "Текущая папка: " + _diskCurrentPath + " • размер: " + SystemHealth.FormatBytes(result.TotalSize);
+                    _lblDiskStatus.Text = "Готово • файлов: " + result.FilesScanned.ToString("N0") + (result.Errors > 0 ? " • нет доступа: " + result.Errors : "");
+                    if (result.Folders.Count == 0 && result.Files.Count == 0) _lblDiskStatus.Text = "Папка пуста или нет доступа";
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                _lblDiskStatus.Text = "Отменено";
+            }
+            catch (Exception ex)
+            {
+                _lblDiskStatus.Text = "Ошибка сканирования";
+                WriteLog("Ошибка анализа диска: " + ex.Message, "err");
+            }
+            finally
+            {
+                if (_diskScanCts == cts) _diskScanCts = null;
+                try { cts.Dispose(); } catch { }
+                _diskScanning = false;
+                if (_diskProgress != null) { _diskProgress.Visible = false; _diskProgress.Style = ProgressBarStyle.Continuous; }
+                _busy = false;
+                SetButtonsEnabled(true);
+                UpdateDiskView();
+            }
+        }
+
+        private void DiskList_DrawItem(object sender, DrawItemEventArgs e)
+        {
+            ListBox lb = sender as ListBox;
+            if (lb == null || e.Index < 0 || e.Index >= lb.Items.Count) return;
+            DiskEntry entry = lb.Items[e.Index] as DiskEntry;
+            if (entry == null) return;
+            bool folders = ReferenceEquals(lb, _diskFoldersList);
+            bool selected = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+            Color bg = selected ? Theme.Color("NavActiveBg") : Theme.Color("Card");
+            Color fg = Theme.Color("Text");
+            using (SolidBrush brush = new SolidBrush(bg)) e.Graphics.FillRectangle(brush, e.Bounds);
+            int width = lb.ClientSize.Width;
+            int y = e.Bounds.Y;
+            int h = e.Bounds.Height;
+            if (folders)
+            {
+                Rectangle nameRect = new Rectangle(8, y, Math.Max(20, width - 200), h);
+                TextRenderer.DrawText(e.Graphics, entry.Name ?? "", lb.Font, nameRect, fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                Rectangle sizeRect = new Rectangle(width - 190, y, 95, h);
+                TextRenderer.DrawText(e.Graphics, SystemHealth.FormatBytes(entry.Size), lb.Font, sizeRect, fg,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                Rectangle pctRect = new Rectangle(width - 86, y, 76, h);
+                TextRenderer.DrawText(e.Graphics, entry.Percent.ToString("0.#") + "%", lb.Font, pctRect, Theme.Color("Muted"),
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            }
+            else
+            {
+                Rectangle nameRect = new Rectangle(8, y, Math.Max(20, width - 116), h);
+                TextRenderer.DrawText(e.Graphics, entry.Name ?? "", lb.Font, nameRect, fg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                Rectangle sizeRect = new Rectangle(width - 108, y, 100, h);
+                TextRenderer.DrawText(e.Graphics, SystemHealth.FormatBytes(entry.Size), lb.Font, sizeRect, fg,
+                    TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+            }
+            using (Pen pen = new Pen(Theme.Color("Border"), 1f))
+            {
+                e.Graphics.DrawLine(pen, e.Bounds.Left + 4, e.Bounds.Bottom - 1, e.Bounds.Right - 4, e.Bounds.Bottom - 1);
+            }
         }
 
         private void BtnAdmin_Click(object sender, EventArgs e)

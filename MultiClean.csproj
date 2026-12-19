@@ -9,9 +9,9 @@
     <ApplicationIcon>assets\multiclean.ico</ApplicationIcon>
     <AssemblyName>MultiClean</AssemblyName>
     <RootNamespace>MultiClean</RootNamespace>
-    <Version>3.0.0</Version>
-    <FileVersion>3.0.0.0</FileVersion>
-    <AssemblyVersion>3.0.0.0</AssemblyVersion>
+    <Version>3.1.0</Version>
+    <FileVersion>3.1.0.0</FileVersion>
+    <AssemblyVersion>3.1.0.0</AssemblyVersion>
     <Product>MultiClean</Product>
     <Company>avegor10</Company>
     <Copyright>Copyright (c) 2026 avegor10</Copyright>

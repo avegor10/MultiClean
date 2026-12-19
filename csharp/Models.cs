@@ -7,8 +7,8 @@ namespace MultiClean
     public static class AppInfo
     {
         public const string Name = "MultiClean";
-        public const string Version = "3.0.0";
-        public const string WindowTitle = "MultiClean 3.0.0 — здоровье и очистка Windows";
+        public const string Version = "3.1.0";
+        public const string WindowTitle = "MultiClean 3.1.0 — здоровье и очистка Windows";
     }
 
     public class OsInfo

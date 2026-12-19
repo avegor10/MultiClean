@@ -36,6 +36,7 @@ jobs:
           if ($p.ExitCode -ne 0) { throw ('SelfTest failed with exit code ' + $p.ExitCode) }
           $text = Get-Content -LiteralPath $log -Raw -Encoding UTF8
           if ($text -notmatch 'SELFTEST_CLEAN Ok=1 Fail=0 Bytes=\d+ Pass=True') { throw 'SelfTest output check failed.' }
+          if ($text -notmatch 'SELFTEST_DISK Total=\d+ Folders=\d+ Files=\d+ Pass=True') { throw 'Disk SelfTest output check failed.' }
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

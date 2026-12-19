@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace MultiClean
@@ -42,13 +43,14 @@ namespace MultiClean
         private HealthData _lastHealth = null;
         private DateTime? _lastHealthAt = null;
         private readonly List<LogEntry> _logEntries = new List<LogEntry>();
-        private Timer _overviewTimer = null;
+        private System.Windows.Forms.Timer _overviewTimer = null;
 
         private static readonly Dictionary<string, PageInfo> PageDefs = new Dictionary<string, PageInfo>
         {
             { "overview", new PageInfo { Title = "Обзор системы", Subtitle = "Оценка здоровья, железо, сеть и рекомендации" } },
             { "cleanup", new PageInfo { Title = "Очистка", Subtitle = "Безопасное удаление временных файлов и кэшей" } },
             { "optimize", new PageInfo { Title = "Оптимизация", Subtitle = "Игровой режим, план питания и освобождение памяти" } },
+            { "disk", new PageInfo { Title = "Диск", Subtitle = "Анализ папок и крупнейших файлов: где занимает место" } },
             { "history", new PageInfo { Title = "История", Subtitle = "Результаты очисток, игрового режима и освобождения памяти" } }
         };
 
@@ -100,6 +102,20 @@ namespace MultiClean
         private Label _historySummary;
         private RoundButton _btnClearHistory;
         private RichTextBox _historyBox;
+
+        private ComboBox _diskCombo;
+        private RoundButton _btnDiskScan;
+        private RoundButton _btnDiskCancel;
+        private RoundButton _btnDiskUp;
+        private RoundButton _btnDiskOpen;
+        private Label _lblDiskPath;
+        private Label _lblDiskStatus;
+        private ProgressBar _diskProgress;
+        private ListBox _diskFoldersList;
+        private ListBox _diskFilesList;
+        private string _diskCurrentPath = "";
+        private CancellationTokenSource _diskScanCts = null;
+        private bool _diskScanning = false;
 
         public MainForm()
         {
@@ -164,6 +180,7 @@ namespace MultiClean
                 { "overview", "Обзор системы" },
                 { "cleanup", "Очистка" },
                 { "optimize", "Оптимизация" },
+                { "disk", "Диск" },
                 { "history", "История" }
             };
             int navY = 116;
@@ -197,6 +214,7 @@ namespace MultiClean
             BuildOverviewPage();
             BuildCleanupPage();
             BuildOptimizePage();
+            BuildDiskPage();
             BuildHistoryPage();
         }
 
@@ -447,6 +465,103 @@ namespace MultiClean
             _btnRamTrim.Click += BtnRamTrim_Click;
         }
 
+        private void BuildDiskPage()
+        {
+            Panel disk = NewPagePanel("disk");
+
+            Panel cardTop = NewCardPanel(0, 0, 958, 146, "Card", 14, disk);
+            NewLabel("Анализ диска", 18, 10, 400, 22, _fontSection, "Text", ContentAlignment.TopLeft, cardTop);
+            NewLabel("Показывает, какие папки и файлы занимают больше всего места. Только просмотр — файлы здесь не удаляются. Частые тяжеловесы: Temp, кэши браузеров, Windows.old, Downloads, Videos.", 18, 34, 922, 30, _fontSmall, "Muted", ContentAlignment.TopLeft, cardTop);
+
+            _diskCombo = new ComboBox();
+            _diskCombo.DropDownStyle = ComboBoxStyle.DropDownList;
+            _diskCombo.Location = new Point(18, 74);
+            _diskCombo.Size = new Size(200, 28);
+            _diskCombo.Font = _fontBase;
+            try
+            {
+                foreach (DriveInfo di in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        if (!di.IsReady) continue;
+                        string root = di.Name;
+                        string display = di.Name.TrimEnd('\\') + "  •  " + SystemHealth.FormatBytes(di.AvailableFreeSpace) + " своб.";
+                        _diskCombo.Items.Add(new DriveItem { Path = root, Display = display });
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+            if (_diskCombo.Items.Count == 0) _diskCombo.Items.Add(new DriveItem { Path = "C:\\", Display = "C:\\" });
+            string sysDrive = SystemHealth.GetSystemDriveRoot();
+            for (int i = 0; i < _diskCombo.Items.Count; i++)
+            {
+                DriveItem d = _diskCombo.Items[i] as DriveItem;
+                if (d != null && d.Path.StartsWith(sysDrive, StringComparison.OrdinalIgnoreCase)) { _diskCombo.SelectedIndex = i; break; }
+            }
+            if (_diskCombo.SelectedIndex < 0) _diskCombo.SelectedIndex = 0;
+            cardTop.Controls.Add(_diskCombo);
+
+            _btnDiskScan = NewButton("Сканировать", 228, 72, 128, 34, "Primary", 10, 9f, ContentAlignment.MiddleCenter, cardTop);
+            _btnDiskCancel = NewButton("Отмена", 364, 72, 104, 34, "Secondary", 10, 9f, ContentAlignment.MiddleCenter, cardTop);
+            _btnDiskUp = NewButton("Вверх", 476, 72, 96, 34, "Secondary", 10, 9f, ContentAlignment.MiddleCenter, cardTop);
+            _btnDiskOpen = NewButton("Открыть в Проводнике", 580, 72, 190, 34, "Secondary", 10, 9f, ContentAlignment.MiddleCenter, cardTop);
+            _btnDiskCancel.Enabled = false;
+            _btnDiskUp.Enabled = false;
+            _btnDiskOpen.Enabled = false;
+            _lblDiskStatus = NewLabel("Готово к сканированию", 778, 76, 162, 24, _fontSmall, "Muted", ContentAlignment.MiddleRight, cardTop);
+            _diskProgress = new ProgressBar();
+            _diskProgress.Location = new Point(778, 104);
+            _diskProgress.Size = new Size(162, 8);
+            _diskProgress.Style = ProgressBarStyle.Marquee;
+            _diskProgress.Visible = false;
+            cardTop.Controls.Add(_diskProgress);
+            _lblDiskPath = NewLabel("Выберите диск и нажмите «Сканировать».", 18, 118, 920, 20, _fontSmall, "Muted", ContentAlignment.TopLeft, cardTop);
+
+            Panel cardFolders = NewCardPanel(0, 158, 590, 488, "Card", 14, disk);
+            NewLabel("Папки", 16, 12, 200, 22, _fontSection, "Text", ContentAlignment.TopLeft, cardFolders);
+            NewLabel("двойной клик — перейти внутрь", 300, 14, 274, 18, _fontSmall, "Muted", ContentAlignment.MiddleRight, cardFolders);
+            NewLabel("Папка", 18, 44, 340, 16, _fontSmall, "Muted", ContentAlignment.TopLeft, cardFolders);
+            NewLabel("Размер", 390, 44, 90, 16, _fontSmall, "Muted", ContentAlignment.MiddleRight, cardFolders);
+            NewLabel("Доля", 492, 44, 70, 16, _fontSmall, "Muted", ContentAlignment.MiddleRight, cardFolders);
+            _diskFoldersList = NewDiskListBox(12, 66, 566, 408, cardFolders);
+
+            Panel cardFiles = NewCardPanel(600, 158, 358, 488, "Card", 14, disk);
+            NewLabel("Крупнейшие файлы", 16, 12, 320, 22, _fontSection, "Text", ContentAlignment.TopLeft, cardFiles);
+            NewLabel("в текущей папке", 16, 34, 320, 16, _fontTiny, "Muted", ContentAlignment.TopLeft, cardFiles);
+            NewLabel("Файл", 18, 54, 210, 14, _fontTiny, "Muted", ContentAlignment.TopLeft, cardFiles);
+            NewLabel("Размер", 250, 54, 90, 14, _fontTiny, "Muted", ContentAlignment.MiddleRight, cardFiles);
+            _diskFilesList = NewDiskListBox(12, 72, 334, 402, cardFiles);
+
+            _btnDiskScan.Click += BtnDiskScan_Click;
+            _btnDiskCancel.Click += BtnDiskCancel_Click;
+            _btnDiskUp.Click += BtnDiskUp_Click;
+            _btnDiskOpen.Click += BtnDiskOpen_Click;
+            _diskCombo.SelectedIndexChanged += DiskCombo_SelectedIndexChanged;
+            _diskFoldersList.DoubleClick += DiskFoldersList_DoubleClick;
+            _diskFilesList.DoubleClick += DiskFilesList_DoubleClick;
+        }
+
+        private ListBox NewDiskListBox(int x, int y, int w, int h, Control parent)
+        {
+            ListBox lb = new ListBox();
+            lb.Location = new Point(x, y);
+            lb.Size = new Size(w, h);
+            lb.DrawMode = DrawMode.OwnerDrawFixed;
+            lb.ItemHeight = 28;
+            lb.IntegralHeight = false;
+            lb.BorderStyle = BorderStyle.None;
+            lb.BackColor = Theme.Color("Card");
+            lb.ForeColor = Theme.Color("Text");
+            lb.Font = _fontBase;
+            lb.HorizontalScrollbar = false;
+            lb.Tag = "DiskList";
+            lb.DrawItem += DiskList_DrawItem;
+            parent.Controls.Add(lb);
+            return lb;
+        }
+
         private void BuildHistoryPage()
         {
             Panel history = NewPagePanel("history");
@@ -468,6 +583,27 @@ namespace MultiClean
             BackColor = Theme.Color("Bg");
             ForeColor = Theme.Color("Text");
             Theme.ApplyToControl(this);
+            try
+            {
+                if (_diskCombo != null)
+                {
+                    _diskCombo.BackColor = Theme.Hex(Theme.Palette["InputBg"]);
+                    _diskCombo.ForeColor = Theme.Hex(Theme.Palette["Text"]);
+                }
+                if (_diskFoldersList != null)
+                {
+                    _diskFoldersList.BackColor = Theme.Color("Card");
+                    _diskFoldersList.ForeColor = Theme.Color("Text");
+                    _diskFoldersList.Invalidate();
+                }
+                if (_diskFilesList != null)
+                {
+                    _diskFilesList.BackColor = Theme.Color("Card");
+                    _diskFilesList.ForeColor = Theme.Color("Text");
+                    _diskFilesList.Invalidate();
+                }
+            }
+            catch { }
             if (_btnTheme != null)
             {
                 _btnTheme.Text = Theme.DarkTheme ? "Светлая тема" : "Тёмная тема";

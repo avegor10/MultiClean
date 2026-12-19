@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 
 namespace MultiClean
 {
@@ -47,6 +48,27 @@ namespace MultiClean
             try { Directory.Delete(sb, true); } catch { }
             Console.WriteLine("SELFTEST_CLEAN Ok=" + r.Ok + " Fail=" + r.Fail + " Bytes=" + r.Bytes +
                 " Pass=" + (pass ? "True" : "False"));
+
+            string sd = Path.Combine(Path.GetTempPath(), "MultiCleanSelfTestDisk_" + Process.GetCurrentProcess().Id);
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(sd, "sub"));
+                File.WriteAllBytes(Path.Combine(sd, "sub", "a.bin"), new byte[100]);
+                File.WriteAllBytes(Path.Combine(sd, "b.bin"), new byte[50]);
+                DiskScanResult dr = DiskAnalyzer.ScanFolder(sd, CancellationToken.None, null);
+                bool diskPass = dr.TotalSize == 150 && dr.Folders.Count == 1 && dr.Folders[0].Size == 100 &&
+                    dr.Files.Count == 1 && dr.Files[0].Size == 50 && dr.FilesScanned == 2;
+                Console.WriteLine("SELFTEST_DISK Total=" + dr.TotalSize + " Folders=" + dr.Folders.Count +
+                    " Files=" + dr.Files.Count + " Pass=" + (diskPass ? "True" : "False"));
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("SELFTEST_DISK Pass=False Error=" + ex.Message);
+            }
+            finally
+            {
+                try { Directory.Delete(sd, true); } catch { }
+            }
             return 0;
         }
     }
